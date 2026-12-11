@@ -4,7 +4,7 @@
 >
 > Self-hosted URL shortener | OpenResty + Go | JSON cold storage | `lua_shared_dict` hot storage | No database or Redis
 
-![Version](https://img.shields.io/badge/version-v3.1.4-4c8bf5)
+![Version](https://img.shields.io/badge/version-v3.1.7-4c8bf5)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![Runtime](https://img.shields.io/badge/runtime-OpenResty%20%2B%20Go-green)
 ![Storage](https://img.shields.io/badge/storage-JSON%20%2B%20shared--dict-orange)
@@ -59,13 +59,29 @@ Short_NURL 的 Lua 后端运行在 OpenResty + LuaJIT 上。
 - **双通道 API**：WebUI API 服务浏览器面板，Headless API 服务脚本与其他后端。
 - **多架构程序**：提供 Windows / Linux 运行包，支持自行使用源码编译。
 
+## v3.1.7 更新
+
+- WSL 在独立压力配置下使用 30,000 条永久链和 30,000 条有效临时链，每条目标 URL 为 2,048 字节，验证了托管装载、手工快照切换和 Go 管理流程。
+- OpenResty 在启动时设置 Lua 搜索路径。热字典容量不足时保留已装载的短链，并通过统计接口报告容量不足。现有部署可按新版示例更新 Lua 路径，并用实际数据核对共享区占用。
+- Go 查询复用冷存储快照，写事务复用不可变的记录内容。列表逐条输出，浏览器面板支持分页，CLI 可流式读取全量列表。
+
+## v3.1.6 更新
+
+合入 v3.1.3 的有效修复：加强配置与内部响应校验，修复过期短码复用、Lua 状态码/计数/回滚及限流清理竞态，改善 Windows 文件访问、前端操作与 CLI 响应处理。保留 v3.1.4 的冷热目标纠正、可取消认证与删除补偿。
+
+后续修复：加载配置时拒绝数据文件路径冲突和无效时区；热写入回滚不再把缺失期限的旧记录恢复为永久链；冷启动、热写入与对账的剩余 TTL 计算恢复为秒级缓存时钟 `ngx.time()`。
+
+源码 ZIP 补齐 `docs/`，包含 OpenResty 集成测试所需的配置示例。纯空白 `site.panel_origin` 回退到站点域名，`internal.host` 在配置加载时拒绝用户信息、查询和片段。请求体重复读取会保留首次错误，已取消的密钥操作在创建目录前退出。
+
+旧配置中的负数、越界值及无效环境变量会在加载时明确报错。
+
 ## 服务可靠性
 
 测试版本 **Short_NURL v3.1.4**。测试在 Windows WSL 2（Ubuntu 24.04 LTS，i7-12700H）上运行，服务端限额为 **2 核、2 GiB**，禁用交换空间。
 
 按 **498 KB/s（3.984 Mbps）** 出站带宽和 99.5% 计划字节预算，HTTP/1.1 明文和 TLS 1.3 分别完成 **611.61** 和 **240.77** 次正确跳转/秒。明文模型每请求约 **810** 个出站字节，TLS 1.3 标定约 **2,057** 个出站字节。两种协议均逐请求新建 TCP，TLS 1.3 每次执行完整握手。
 
-跳转计时从客户端开始建连，到收到短链服务的完整 `302` 为止，成功判定同时校验 `Location`。测试只请求短链服务。百分比表示计划出站字节预算，P99 为第 99 百分位延迟。手工模式默认发布上限为 **30,000 条**永久与临时短链合计。6 万条跳转场景在隔离副本中提高了条目上限，并关闭了默认跳转限流。
+跳转计时从客户端开始建连，到收到短链服务的完整 `302` 为止，成功判定同时校验 `Location`。测试只请求短链服务。百分比表示计划出站字节预算，P99 为第 99 百分位延迟。压测版本的手工模式默认发布上限为 **30,000 条**永久与临时短链合计。6 万条跳转场景在隔离副本中提高了条目上限，并关闭了默认跳转限流。
 
 ### 6 万条短链带宽步进阶梯表（TLS 1.3）
 
@@ -176,7 +192,7 @@ chmod +x ./bin/nurl-server ./bin/nurl ./bin/nurl-key
 ./bin/nurl-server -version
 ```
 
-应看到 `3.1.4_GitHub`。Windows 使用 `.\bin\nurl-server.exe -version`，其余命令也使用对应的 `.exe` 文件。
+应看到 `3.1.7_GitHub`。Windows 使用 `.\bin\nurl-server.exe -version`，其余命令也使用对应的 `.exe` 文件。
 
 ### 2. 修改自己的配置
 
@@ -281,7 +297,7 @@ Windows 可使用 `curl.exe`。预期响应为：
 
 临时短链额外包含 `t`，保存 ISO 8601 格式的过期时间。
 
-- `cold_fallback=false`：默认严格模式。热同步失败时返回 `503`，不提交本次冷存储变更。
+- `cold_fallback=false`：默认严格模式。创建预检失败、永久链去重热同步未确认或删除热同步未确认时返回 `503`。新建冷记录已经提交后，热发布未确认仍保留记录，返回 `200`、`synced=false` 和 `warning`，等待后台对账。
 - `cold_fallback=true`：允许热同步未确认时提交冷数据，并返回 `synced=false` 和 `warning`。创建的链接可能暂不可用，删除的链接可能仍可访问，等待后台对账。
 
 ## Key 类型
@@ -307,6 +323,8 @@ Windows 可使用 `curl.exe`。预期响应为：
 | `POST` | `/api/delete` | 删除短链 |
 | `GET` | `/api/list` | 查询短链列表 |
 | `GET` | `/api/stat` | 查询冷存储计数和热存储诊断信息 |
+
+两个通道的列表接口均可传入 `limit`（1–1000）和 `offset`（从 0 开始），每组各返回一页。还有数据时响应包含 `next_offset`。浏览器面板每组每页 100 条。
 
 ### Headless API
 
@@ -373,7 +391,7 @@ Linux 常用本地命令（Windows 使用对应 `.exe`）：
 | 普通 Key（常驻、一次性） | 10000 | 500 |
 | 服务 Key | 10000 | 500 |
 
-对应 `quota.perm_limit`、`temp_limit`、`svc_perm_limit`、`svc_temp_limit`，四项配置的合计不得超过 30000。各类 Key 共用短链存储，请求按调用类型使用对应上限；这些配置不提供多租户数据隔离。调整容量时还需评估 Lua 共享字典大小。
+对应 `quota.perm_limit`、`temp_limit`、`svc_perm_limit`、`svc_temp_limit`，永久库和临时库分别取普通 Key 与服务 Key 阈值的较大值，两库合计最多 30,000 条，可配置为远期的 20,000 条永久链和 10,000 条临时链。托管模式每个冷库文件的读取上限为 160 MiB。共享区容量按实际 URL 长度和快照占用核对。 [托管配置](docs/02/08.mdx) · [手工配置](docs/02/07.mdx)
 
 ## 测试与适用场景
 
