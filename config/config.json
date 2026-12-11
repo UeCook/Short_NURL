@@ -45,6 +45,13 @@
   "policy": {
     "cold_fallback": false
   },
+  "batch": {
+    "enabled": true,
+    "queue_capacity": 64,
+    "max_batch": 16,
+    "window_ms": 3,
+    "publish_concurrency": 4
+  },
   "abuse": {
     "enabled": true,
     "requests_per_minute": 30,

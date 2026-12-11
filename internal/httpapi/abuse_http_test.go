@@ -55,7 +55,8 @@ func newProtectedFixture(t *testing.T) *protectedFixture {
 		t.Fatal(err)
 	}
 	hotClient := hot.New("http://127.0.0.1:1", "", time.Millisecond, 1, 0)
-	s := NewServer(cfg, keys, auth.New(keys), link.NewServices(cfg, hotClient), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	authSvc := auth.New(keys)
+	s := NewServer(cfg, keys, authSvc, link.NewServices(cfg, hotClient, authSvc), slog.New(slog.NewTextHandler(io.Discard, nil)))
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	s.guard.now = func() time.Time { return now }
 	return &protectedFixture{s, resident, onetime[0], service, &now}

@@ -1,0 +1,17 @@
+.tools/
+backend/data/
+backend/keys/
+backend/internal/
+logs/
+bin/
+dist/
+client_body_temp/
+proxy_temp/
+fastcgi_temp/
+uwsgi_temp/
+scgi_temp/
+*.exe
+*.setup-backup
+*.bak
+*.lock
+*.go.tmp-*

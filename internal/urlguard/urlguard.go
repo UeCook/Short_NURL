@@ -48,13 +48,18 @@ func Validate(raw string) (string, *Error) {
 
 // Check 校验已 trim 的目标链接（合法性 → 长度 → 私网）。
 func Check(urlStr string) *Error {
+	return CheckContext(context.Background(), urlStr)
+}
+
+// CheckContext 使用调用方期限执行 DNS 解析，取消时按私网拒绝。
+func CheckContext(ctx context.Context, urlStr string) *Error {
 	if _, ok := ParseHTTPURL(urlStr); !ok {
 		return &Error{CodeInvalidURL, "目标链接无效"}
 	}
 	if len(urlStr) > 2048 {
 		return &Error{CodeURLTooLong, "目标链接过长（最大 2048 字符）"}
 	}
-	if IsPrivate(urlStr) {
+	if isPrivateContext(ctx, urlStr) {
 		return &Error{CodePrivateURL, "目标链接指向内网地址，已被拒绝"}
 	}
 	return nil
@@ -85,6 +90,10 @@ func ParseHTTPURL(u string) (*url.URL, bool) {
 // IsPrivate 判定 URL 是否指向内网/保留地址（true = 拒绝）。
 // 创建路径使用此函数：先解析字面量，再对域名做 DNS 解析。
 func IsPrivate(raw string) bool {
+	return isPrivateContext(context.Background(), raw)
+}
+
+func isPrivateContext(parent context.Context, raw string) bool {
 	host := hostname(raw)
 	if host == "" {
 		return true
@@ -103,7 +112,7 @@ func IsPrivate(raw string) bool {
 	if isLocalHostname(host) || looksNumericHost(host) {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {

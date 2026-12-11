@@ -1,11 +1,10 @@
-// Package apikey 实现 KeyStore（SHA-256 哈希 + Base58 明文 + 一次性预约状态机）。
+// Package apikey 实现 KeyStore（Base58 明文凭证与一次性预约状态机）。
 package apikey
 
 import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -23,23 +22,26 @@ import (
 
 // Resident 常驻 Key 槽位。
 type Resident struct {
-	KeyHash   string `json:"key_hash"`
-	KeyPrefix string `json:"key_prefix"`
-	Created   string `json:"created"`
-	Expires   string `json:"expires"`
+	KeyHash    string `json:"key_hash,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	KeyPrefix  string `json:"key_prefix"`
+	Created    string `json:"created"`
+	Expires    string `json:"expires"`
 }
 
 // Service 服务 Key 槽位。
 type Service struct {
-	KeyHash   string `json:"key_hash"`
-	KeyPrefix string `json:"key_prefix"`
-	Created   string `json:"created"`
-	Label     string `json:"label"`
+	KeyHash    string `json:"key_hash,omitempty"`
+	Credential string `json:"credential,omitempty"`
+	KeyPrefix  string `json:"key_prefix"`
+	Created    string `json:"created"`
+	Label      string `json:"label"`
 }
 
 // PoolSlot 一次性 Key 槽位。
 type PoolSlot struct {
-	KeyHash          *string `json:"key_hash"`
+	KeyHash          *string `json:"key_hash,omitempty"`
+	Credential       *string `json:"credential,omitempty"`
 	KeyPrefix        string  `json:"key_prefix"`
 	Created          string  `json:"created"`
 	ReservedAt       *int64  `json:"reserved_at,omitempty"`
@@ -93,9 +95,19 @@ func successResult(t string, token string) VerifyResult {
 	return VerifyResult{OK: true, KeyType: t, ReservationToken: token}
 }
 
-func hashHex(raw string) string {
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
+func matchesCredential(current, previous, raw string) bool {
+	return current != "" && constantTimeEqual(current, raw) || previous != "" && constantTimeEqual(previous, raw)
+}
+
+func dereference(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func slotOccupied(slot *PoolSlot) bool {
+	return slot.Credential != nil && *slot.Credential != "" || slot.KeyHash != nil && *slot.KeyHash != "" && *slot.KeyHash != "0"
 }
 
 func constantTimeEqual(a, b string) bool {
@@ -135,8 +147,6 @@ func (k *KeyStore) VerifyContext(ctx context.Context, rawKey string, allowedType
 		return backendErrorResult()
 	}
 
-	hash := hashHex(rawKey)
-
 	unlock, err := k.lock(ctx)
 	if err != nil {
 		return backendErrorResult()
@@ -155,8 +165,7 @@ func (k *KeyStore) VerifyContext(ctx context.Context, rawKey string, allowedType
 	}
 
 	// 常驻 Key
-	if keys.Resident != nil && keys.Resident.KeyHash != "" &&
-		constantTimeEqual(keys.Resident.KeyHash, hash) {
+	if keys.Resident != nil && matchesCredential(keys.Resident.Credential, keys.Resident.KeyHash, rawKey) {
 		if !contains(allowedTypes, "resident") {
 			return wrongChannelResult()
 		}
@@ -171,8 +180,7 @@ func (k *KeyStore) VerifyContext(ctx context.Context, rawKey string, allowedType
 	}
 
 	// 服务 Key
-	if keys.Service != nil && keys.Service.KeyHash != "" &&
-		constantTimeEqual(keys.Service.KeyHash, hash) {
+	if keys.Service != nil && matchesCredential(keys.Service.Credential, keys.Service.KeyHash, rawKey) {
 		if !contains(allowedTypes, "service") {
 			return wrongChannelResult()
 		}
@@ -181,10 +189,10 @@ func (k *KeyStore) VerifyContext(ctx context.Context, rawKey string, allowedType
 
 	// 一次性 Key 池
 	for _, slot := range keys.OnetimePool {
-		if slot == nil || slot.KeyHash == nil || *slot.KeyHash == "" {
+		if slot == nil || !slotOccupied(slot) {
 			continue
 		}
-		if !constantTimeEqual(*slot.KeyHash, hash) {
+		if !matchesCredential(dereference(slot.Credential), dereference(slot.KeyHash), rawKey) {
 			continue
 		}
 		if !contains(allowedTypes, "onetime") {
@@ -227,8 +235,7 @@ func (k *KeyStore) CompleteOnetimeContext(ctx context.Context, reservationToken 
 				continue
 			}
 			if success || (k.now()-slotReservedAt(slot) >= 60) {
-				empty := ""
-				slot.KeyHash = &empty
+				slot.KeyHash, slot.Credential = nil, nil
 			}
 			slot.ReservedAt = nil
 			slot.ReservationToken = nil
@@ -259,10 +266,10 @@ func (k *KeyStore) GenerateResident() (string, error) {
 			return err
 		}
 		keys.Resident = &Resident{
-			KeyHash:   hashHex(raw),
-			KeyPrefix: prefix8(raw),
-			Created:   created,
-			Expires:   expires,
+			Credential: raw,
+			KeyPrefix:  prefix8(raw),
+			Created:    created,
+			Expires:    expires,
 		}
 		return k.writeLocked(keys)
 	})
@@ -275,48 +282,17 @@ func (k *KeyStore) GenerateResident() (string, error) {
 // FillPool 补充一次性 Key 池，返回新生成的明文列表。
 func (k *KeyStore) FillPool() ([]string, error) {
 	var newKeys []string
+	var changed bool
 	err := k.withLock(func(keys *File) error {
-		reapReservations(keys, k.now())
-		for i, slot := range keys.OnetimePool {
-			if slot == nil {
-				slot = &PoolSlot{}
-				keys.OnetimePool[i] = slot
-			}
-			if slot.KeyHash == nil || *slot.KeyHash == "" || *slot.KeyHash == "0" {
-				raw, err := generateRawKey()
-				if err != nil {
-					return err
-				}
-				created, err := isoutil.Format(k.now(), k.tz)
-				if err != nil {
-					return err
-				}
-				h := hashHex(raw)
-				p := prefix8(raw)
-				slot.KeyHash = &h
-				slot.KeyPrefix = p
-				slot.Created = created
-				slot.ReservedAt = nil
-				slot.ReservationToken = nil
-				newKeys = append(newKeys, raw)
-			}
+		reaped := reapReservations(keys, k.now())
+		filled, err := fillPoolLocked(keys, k.now(), k.tz, k.poolSize)
+		if err != nil {
+			return err
 		}
-		for len(keys.OnetimePool) < k.poolSize {
-			raw, err := generateRawKey()
-			if err != nil {
-				return err
-			}
-			created, err := isoutil.Format(k.now(), k.tz)
-			if err != nil {
-				return err
-			}
-			h := hashHex(raw)
-			keys.OnetimePool = append(keys.OnetimePool, &PoolSlot{
-				KeyHash:   &h,
-				KeyPrefix: prefix8(raw),
-				Created:   created,
-			})
-			newKeys = append(newKeys, raw)
+		newKeys = filled
+		changed = reaped || len(filled) > 0
+		if !changed {
+			return nil
 		}
 		return k.writeLocked(keys)
 	})
@@ -328,6 +304,94 @@ func (k *KeyStore) FillPool() ([]string, error) {
 
 // ErrServiceExists 服务密钥已存在。
 var ErrServiceExists = errors.New("服务密钥已存在，请先撤销旧密钥")
+
+// Initialize 在一次持锁写入中补齐常驻密钥和一次性密钥池，返回新明文。
+// 已有常驻密钥保持不变；失败时密钥文件不被修改。
+func (k *KeyStore) Initialize() (resident string, onetime []string, err error) {
+	err = k.withLock(func(keys *File) error {
+		now := k.now()
+		changed := reapReservations(keys, now)
+		if keys.Resident == nil {
+			raw, genErr := generateRawKey()
+			if genErr != nil {
+				return genErr
+			}
+			created, formatErr := isoutil.Format(now, k.tz)
+			if formatErr != nil {
+				return formatErr
+			}
+			expires, formatErr := isoutil.Format(now+int64(k.ttlDays)*86400, k.tz)
+			if formatErr != nil {
+				return formatErr
+			}
+			keys.Resident = &Resident{
+				Credential: raw,
+				KeyPrefix:  prefix8(raw),
+				Created:    created,
+				Expires:    expires,
+			}
+			resident = raw
+			changed = true
+		}
+		filled, fillErr := fillPoolLocked(keys, now, k.tz, k.poolSize)
+		if fillErr != nil {
+			return fillErr
+		}
+		onetime = filled
+		if !changed && len(onetime) == 0 {
+			return nil
+		}
+		return k.writeLocked(keys)
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return resident, onetime, nil
+}
+
+// fillPoolLocked 在持锁状态下补齐一次性池，返回新明文；不写文件。
+func fillPoolLocked(keys *File, now int64, tz string, poolSize int) ([]string, error) {
+	var newKeys []string
+	for index, slot := range keys.OnetimePool {
+		if slot == nil {
+			slot = &PoolSlot{}
+			keys.OnetimePool[index] = slot
+		}
+		if !slotOccupied(slot) {
+			raw, err := generateRawKey()
+			if err != nil {
+				return nil, err
+			}
+			created, err := isoutil.Format(now, tz)
+			if err != nil {
+				return nil, err
+			}
+			slot.Credential = &raw
+			slot.KeyPrefix = prefix8(raw)
+			slot.Created = created
+			slot.ReservedAt = nil
+			slot.ReservationToken = nil
+			newKeys = append(newKeys, raw)
+		}
+	}
+	for len(keys.OnetimePool) < poolSize {
+		raw, err := generateRawKey()
+		if err != nil {
+			return nil, err
+		}
+		created, err := isoutil.Format(now, tz)
+		if err != nil {
+			return nil, err
+		}
+		keys.OnetimePool = append(keys.OnetimePool, &PoolSlot{
+			Credential: &raw,
+			KeyPrefix:  prefix8(raw),
+			Created:    created,
+		})
+		newKeys = append(newKeys, raw)
+	}
+	return newKeys, nil
+}
 
 // GenerateService 生成服务密钥。
 func (k *KeyStore) GenerateService(label string) (string, error) {
@@ -349,10 +413,10 @@ func (k *KeyStore) GenerateService(label string) (string, error) {
 			label = "default"
 		}
 		keys.Service = &Service{
-			KeyHash:   hashHex(raw),
-			KeyPrefix: prefix8(raw),
-			Created:   created,
-			Label:     label,
+			Credential: raw,
+			KeyPrefix:  prefix8(raw),
+			Created:    created,
+			Label:      label,
 		}
 		return k.writeLocked(keys)
 	})
@@ -416,16 +480,20 @@ func (k *KeyStore) Status() (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
+	return buildStatus(keys, k.poolSize), nil
+}
+
+func buildStatus(keys *File, poolSize int) *Status {
 	st := &Status{
 		Resident:        keys.Resident,
 		Service:         keys.Service,
-		OnetimePoolSize: k.poolSize,
+		OnetimePoolSize: poolSize,
 	}
 	for _, slot := range keys.OnetimePool {
 		if slot == nil {
 			continue
 		}
-		consumed := slot.KeyHash == nil || *slot.KeyHash == "" || *slot.KeyHash == "0"
+		consumed := !slotOccupied(slot)
 		reserved := !consumed && slot.ReservedAt != nil && *slot.ReservedAt > 0
 		if reserved {
 			st.OnetimeReservedCount++
@@ -448,7 +516,7 @@ func (k *KeyStore) Status() (*Status, error) {
 			Reserved: reserved,
 		})
 	}
-	return st, nil
+	return st
 }
 
 // ── 内部 ────────────────────────────────────────────────────────
@@ -509,6 +577,20 @@ func (k *KeyStore) readLocked() (*File, error) {
 	return decodeFile(raw)
 }
 
+// ReadOnlyStatus 返回密钥状态，不清理预约，也不写入文件。
+func (k *KeyStore) ReadOnlyStatus() (*Status, error) {
+	unlock, err := k.lock(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	keys, err := k.readLocked()
+	if err != nil {
+		return nil, err
+	}
+	return buildStatus(keys, k.poolSize), nil
+}
+
 func (k *KeyStore) writeLocked(keys *File) error {
 	if keys.OnetimePool == nil {
 		keys.OnetimePool = []*PoolSlot{}
@@ -517,7 +599,7 @@ func (k *KeyStore) writeLocked(keys *File) error {
 	if err != nil {
 		return err
 	}
-	// keys.json 含认证摘要，只允许属主读写。不继承旧文件的宽松权限：
+	// keys.json 含认证凭证，只允许属主读写。不继承旧文件的宽松权限：
 	// 历史版本首次写入为 0644，收紧时不能继续沿用。
 	mode := os.FileMode(0o600)
 	return store.WriteFileAtomic(k.path, payload, mode, true)
@@ -529,6 +611,9 @@ func decodeFile(raw []byte) (*File, error) {
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, errors.New("keys.json 文件为空")
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, errors.New("keys.json 数据损坏")
 	}
 	var keys File
 	if err := json.Unmarshal(raw, &keys); err != nil {
@@ -548,8 +633,7 @@ func reapReservations(keys *File, now int64) bool {
 		}
 		at := slotReservedAt(slot)
 		if at > 0 && now-at >= 60 {
-			empty := ""
-			slot.KeyHash = &empty
+			slot.KeyHash, slot.Credential = nil, nil
 			slot.ReservedAt = nil
 			slot.ReservationToken = nil
 			changed = true

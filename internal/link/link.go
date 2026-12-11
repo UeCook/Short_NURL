@@ -2,12 +2,14 @@
 package link
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/UeCook/Short_NURL/internal/auth"
 	"github.com/UeCook/Short_NURL/internal/config"
 	"github.com/UeCook/Short_NURL/internal/hot"
 	"github.com/UeCook/Short_NURL/internal/store"
@@ -16,24 +18,37 @@ import (
 const (
 	mutationTimeout = 10 * time.Second
 	coldLockWait    = 2 * time.Second
+	commitGrace     = 2 * time.Second
 )
 
 // Services 业务服务集合。
 type Services struct {
-	Cfg  *config.Config
-	Perm *store.Store
-	Temp *store.Store
-	Hot  *hot.Client
+	Cfg   *config.Config
+	Perm  *store.Store
+	Temp  *store.Store
+	Hot   *hot.Client
+	Auth  *auth.Auth
+	queue *createQueue
 }
 
 // NewServices 构造业务服务。
-func NewServices(cfg *config.Config, hotClient *hot.Client) *Services {
-	return &Services{
+func NewServices(cfg *config.Config, hotClient *hot.Client, authService *auth.Auth) *Services {
+	service := &Services{
 		Cfg:  cfg,
 		Perm: store.New(cfg.PermPath, cfg.Site.TzOffset),
-		Temp: store.New(cfg.TempPath, cfg.Site.TzOffset),
+		Temp: store.NewTemporary(cfg.TempPath, cfg.Site.TzOffset),
 		Hot:  hotClient,
+		Auth: authService,
 	}
+	service.queue = newCreateQueue(cfg.Batch, service.createBatch, cfg.Server.ShutdownTimeoutSec)
+	return service
+}
+
+func (s *Services) Shutdown(ctx context.Context) error {
+	if s.queue == nil {
+		return nil
+	}
+	return s.queue.Shutdown(ctx)
 }
 
 // BizResponse 业务层标准响应。
@@ -43,6 +58,8 @@ type BizResponse struct {
 	Code       string
 	Message    string
 	HTTPStatus int
+	RetryAfter int
+	Committed  bool
 }
 
 // Success 成功响应。

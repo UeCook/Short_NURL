@@ -30,21 +30,32 @@ type envelope struct {
 
 // Store 单个 JSON 数据文件。
 type Store struct {
-	path         string
-	tz           string
-	operation    chan struct{} // 串行化同一 Store 的完整持锁操作
-	stateMu      sync.Mutex    // 保护 lock，包含未持锁时的状态检查
-	lock         *locked
-	snapshotMu   sync.Mutex
-	snapshot     *Snapshot
-	snapshotInfo os.FileInfo
+	path             string
+	tz               string
+	operation        chan struct{} // 串行化同一 Store 的完整持锁操作
+	stateMu          sync.Mutex    // 保护 lock，包含未持锁时的状态检查
+	lock             *locked
+	snapshotMu       sync.Mutex
+	snapshot         *Snapshot
+	snapshotInfo     os.FileInfo
+	snapshotKind     storeKind
+	snapshotRevision uint64
 }
 
 // Snapshot 中的数据与短码顺序仅供查询，写事务始终独立解析可修改的数据。
 type Snapshot struct {
-	Data  Data
-	Codes []string
+	Data     Data
+	Codes    []string
+	urls     *urlIndex
+	revision uint64
 }
+
+type storeKind int
+
+const (
+	permanentStore storeKind = iota
+	temporaryStore
+)
 
 type locked struct {
 	unlock fslock.Unlock
@@ -56,6 +67,12 @@ func New(path, tz string) *Store {
 		path = filepath.Clean(path)
 	}
 	return &Store{path: path, tz: tz, operation: make(chan struct{}, 1)}
+}
+
+func NewTemporary(path, tz string) *Store {
+	storage := New(path, tz)
+	storage.snapshotKind = temporaryStore
+	return storage
 }
 
 // Path 返回数据文件路径。
@@ -106,9 +123,26 @@ func (s *Store) Snapshot() (*Snapshot, error) {
 		s.snapshot, s.snapshotInfo = nil, nil
 		return nil, err
 	}
-	s.snapshot = &Snapshot{Data: data, Codes: SortedCodes(data)}
+	s.snapshot = newSnapshot(data, s.snapshotKind)
+	s.snapshotRevision++
+	s.snapshot.revision = s.snapshotRevision
 	s.snapshotInfo = loadedInfo
 	return s.snapshot, nil
+}
+
+func newSnapshot(data Data, kind storeKind) *Snapshot {
+	snapshot := &Snapshot{Data: data, Codes: SortedCodes(data)}
+	if kind == permanentStore {
+		snapshot.urls = newURLIndex(data)
+	}
+	return snapshot
+}
+
+func (snapshot *Snapshot) LookupURL(url string) (string, bool) {
+	if snapshot.urls == nil {
+		return "", false
+	}
+	return snapshot.urls.lookup(url)
 }
 
 // LockBegin 获取存储排他锁（阻塞）。
@@ -181,7 +215,27 @@ func (s *Store) WriteLocked(data Data) error {
 	if err != nil {
 		return err
 	}
-	return writeFilesAtomic(context.Background(), []fileWrite{write})
+	if err := writeFilesAtomic(context.Background(), []fileWrite{write}); err != nil {
+		return err
+	}
+	return s.publish(cloneTransactionData(&Snapshot{Data: data}), nil)
+}
+
+func (s *Store) publish(data Data, index *urlIndex) error {
+	info, err := os.Stat(s.path)
+	if err != nil {
+		info = nil
+	}
+	s.snapshotMu.Lock()
+	s.snapshot = &Snapshot{Data: data, Codes: SortedCodes(data), urls: index}
+	if s.snapshotKind == permanentStore && s.snapshot.urls == nil {
+		s.snapshot.urls = newURLIndex(data)
+	}
+	s.snapshotRevision++
+	s.snapshot.revision = s.snapshotRevision
+	s.snapshotInfo = info
+	s.snapshotMu.Unlock()
+	return nil
 }
 
 func (s *Store) dataWrite(data Data) (fileWrite, error) {
@@ -250,7 +304,7 @@ func WithBothLocksContext(ctx, waitCtx context.Context, first, second *Store, fn
 		if err != nil {
 			return nil, err
 		}
-		data[st.path] = cloneData(snapshot.Data)
+		data[st.path] = cloneTransactionData(snapshot)
 		entryCount += len(snapshot.Data)
 	}
 
@@ -292,36 +346,62 @@ func WithBothLocksContext(ctx, waitCtx context.Context, first, second *Store, fn
 	if err := writeFilesAtomic(ctx, writes); err != nil {
 		return nil, err
 	}
+	for _, storage := range stores {
+		changed := false
+		for _, path := range res.Write {
+			if path == storage.path {
+				changed = true
+			}
+		}
+		if changed {
+			if err := storage.publish(cloneTransactionData(&Snapshot{Data: data[storage.path]}), nil); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return res.Result, nil
 }
 
-// 写事务复用不可变的字符串，只复制回调可能修改的 JSON 对象和数组。
-func cloneData(data Data) Data {
-	result := maps.Clone(data)
-	for code, item := range result {
-		result[code] = cloneJSON(item)
+func cloneTransactionData(snapshot *Snapshot) Data {
+	result := maps.Clone(snapshot.Data)
+	for code, value := range result {
+		result[code] = cloneJSON(value)
 	}
 	return result
 }
 
-func cloneJSON(item any) any {
-	switch value := item.(type) {
+func cloneJSON(value any) any {
+	switch item := value.(type) {
 	case map[string]any:
-		object := maps.Clone(value)
-		for key, child := range object {
-			object[key] = cloneJSON(child)
+		result := maps.Clone(item)
+		for key, child := range result {
+			result[key] = cloneJSON(child)
 		}
-		return object
+		return result
 	case []any:
-		array := make([]any, len(value))
-		for i, child := range value {
-			array[i] = cloneJSON(child)
+		result := make([]any, len(item))
+		for index, child := range item {
+			result[index] = cloneJSON(child)
 		}
-		return array
+		return result
+	case map[string]string:
+		result := make(map[string]any, len(item))
+		for key, child := range item {
+			result[key] = child
+		}
+		return result
+	case []string:
+		result := make([]any, len(item))
+		for index, child := range item {
+			result[index] = child
+		}
+		return result
 	default:
 		return value
 	}
 }
+
+// 写事务复用不可变的字符串，只复制回调可能修改的 JSON 对象和数组。
 
 // Entry 取出 code 对应的条目对象（PHP 的 is_array 判定）。
 func (d Data) Entry(code string) (map[string]any, bool) {

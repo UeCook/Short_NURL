@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/UeCook/Short_NURL/internal/httpapi"
 	"github.com/UeCook/Short_NURL/internal/isoutil"
 	"github.com/UeCook/Short_NURL/internal/link"
+	"github.com/UeCook/Short_NURL/internal/setup"
 	"github.com/UeCook/Short_NURL/internal/store"
 	"github.com/UeCook/Short_NURL/internal/urlguard"
 )
@@ -31,14 +33,16 @@ var version = "3.1.7_GitHub"
 
 func main() {
 	var (
-		configPath string
-		check      bool
-		verifyData bool
-		showVer    bool
+		configPath   string
+		check        bool
+		verifyData   bool
+		checkRuntime bool
+		showVer      bool
 	)
 	flag.StringVar(&configPath, "config", "", "配置文件路径（默认 config/config.json）")
 	flag.BoolVar(&check, "check", false, "自检后退出")
 	flag.BoolVar(&verifyData, "verify-data", false, "按 Lua 冷启动规则校验冷存储后退出")
+	flag.BoolVar(&checkRuntime, "check-runtime", false, "检查配置、文件及内部 Lua 服务")
 	flag.BoolVar(&showVer, "version", false, "显示版本")
 	flag.Parse()
 
@@ -58,6 +62,9 @@ func main() {
 	}
 	if verifyData {
 		os.Exit(runVerifyData(cfg))
+	}
+	if checkRuntime {
+		os.Exit(runRuntimeCheck(cfg))
 	}
 
 	logger := newLogger(cfg)
@@ -81,7 +88,7 @@ func main() {
 		cfg.Internal.MaxRetries,
 		cfg.Internal.BackoffMS,
 	)
-	links := link.NewServices(cfg, hotClient)
+	links := link.NewServices(cfg, hotClient, authSvc)
 
 	srv := &http.Server{
 		Addr:              cfg.Server.Listen,
@@ -121,8 +128,13 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(),
 		time.Duration(cfg.Server.ShutdownTimeoutSec)*time.Second)
 	defer cancel()
+	queueDone := make(chan error, 1)
+	go func() { queueDone <- links.Shutdown(ctx) }()
 	if err := srv.Shutdown(ctx); err != nil {
 		logger.Error("优雅停机失败", "err", err)
+	}
+	if err := <-queueDone; err != nil {
+		logger.Error("创建队列停机失败", "err", err)
 	}
 	logger.Info("已退出")
 }
@@ -205,6 +217,26 @@ func runCheck(cfg *config.Config) int {
 		return 0
 	}
 	fmt.Println("自检未通过。")
+	return 1
+}
+
+func runRuntimeCheck(cfg *config.Config) int {
+	options := setup.DefaultOptions()
+	options.Output = filepath.Dir(cfg.ConfigDir)
+	results := setup.CheckConfig(context.Background(), options, cfg)
+	client := hot.New(cfg.Internal.Host, cfg.InternalTokenPath, time.Duration(cfg.Internal.TimeoutSec*float64(time.Second)), 1, cfg.Internal.BackoffMS)
+	_, _, _, hotOK := client.StatWithCapacity()
+	hotError := error(nil)
+	if !hotOK {
+		hotError = fmt.Errorf("内部 Lua 服务不可访问，或内部令牌不匹配")
+	}
+	results = append(results, setup.CheckResult{Name: "内部 Lua 服务", Message: "通过", OK: hotOK})
+	if hotError != nil {
+		results[len(results)-1].Message = hotError.Error()
+	}
+	if setup.PrintChecks(results, os.Stdout) {
+		return 0
+	}
 	return 1
 }
 

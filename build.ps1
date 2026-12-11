@@ -85,7 +85,7 @@ try {
         }
 
         # Include license notices and runtime assets, then create an empty data directory.
-        $runtimePaths = @('LICENSE.txt', 'NOTICE.txt', 'README.md', 'BUILD.md', 'index.html', 'frontend', 'config', 'backend/lua', 'deploy/nginx', 'deploy/linux')
+        $runtimePaths = @('LICENSE.txt', 'NOTICE.txt', 'README.md', 'BUILD.md', 'index.html', 'frontend', 'config', 'backend/lua', 'deploy/nginx', 'deploy/linux', 'deploy/SETUP.md')
         foreach ($relativePath in $runtimePaths) {
             $source = Join-Path $projectRoot $relativePath
             $destination = Join-Path $packagePath $relativePath
@@ -121,12 +121,6 @@ try {
     $archives += $sourceZipPath
     Write-Host "Created $sourceZipPath"
 
-    $hashLines = foreach ($archive in ($archives | Sort-Object)) {
-        $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-        $hash + '  ' + [System.IO.Path]::GetFileName($archive)
-    }
-    $checksumName = if ($targets.Count -eq 7) { 'SHA256SUMS.txt' } else { 'SHA256SUMS-' + ($targets -join '_') + '.txt' }
-    $hashLines | Set-Content -LiteralPath (Join-Path $outputRoot $checksumName) -Encoding ASCII
     Write-Host "Release output: $outputRoot"
 }
 finally {

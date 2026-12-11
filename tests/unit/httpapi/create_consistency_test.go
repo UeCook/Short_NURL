@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -151,21 +152,74 @@ func TestCreateColdFailureNeverPublishes(t *testing.T) {
 	}
 }
 
+func TestFailedCreateKeepsOnetimeKeyAvailable(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		name := "direct"
+		if enabled {
+			name = "batch"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.cfg.Batch.Enabled = enabled
+			if err := os.WriteFile(h.cfg.PermPath, []byte(`{"d":{}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(h.cfg.PermPath+".bak", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			resp, raw := h.do(t, http.MethodPost, "/api/create", h.onetime,
+				`{"url":"https://8.8.8.8/failed-create","code":"abcd"}`)
+			if resp.StatusCode != 500 || decodeBody(t, raw)["code"] != "write_failed" {
+				t.Fatalf("failed create: %d %s", resp.StatusCode, raw)
+			}
+			status, err := h.keys.Status()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, item := range status.OnetimePool {
+				if item.Prefix == h.onetime[:8] && (item.Consumed || item.Reserved) {
+					t.Fatalf("failed create consumed the one-time key: %+v", item)
+				}
+			}
+			if err := os.Remove(h.cfg.PermPath + ".bak"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(h.cfg.PermPath); err != nil {
+				t.Fatal(err)
+			}
+			resp, raw = h.do(t, http.MethodPost, "/api/create", h.onetime,
+				`{"url":"https://8.8.8.8/failed-create","code":"abcd"}`)
+			result := decodeBody(t, raw)
+			if resp.StatusCode != 200 || result["key_consumed"] != true {
+				t.Fatalf("retry with same key: %d %s", resp.StatusCode, raw)
+			}
+		})
+	}
+}
+
 func TestCommittedCreateReportsUnconfirmedKeyConsumption(t *testing.T) {
 	for _, path := range []string{"/api/create", "/headless/api/create"} {
 		t.Run(path, func(t *testing.T) {
 			h := newHarness(t)
-			backup := h.cfg.KeysPath + ".bak"
+			var reservedKeys []byte
+			var breakOnce sync.Once
 			h.lua.mu.Lock()
 			h.lua.onSet = func(string) {
-				// The initial reservation has persisted. Fail only the completion write.
-				if err := os.Remove(backup); err != nil {
-					t.Error(err)
-					return
-				}
-				if err := os.Mkdir(backup, 0o700); err != nil {
-					t.Error(err)
-				}
+				breakOnce.Do(func() {
+					var readErr error
+					reservedKeys, readErr = os.ReadFile(h.cfg.KeysPath)
+					if readErr != nil {
+						t.Error(readErr)
+						return
+					}
+					if err := os.Remove(h.cfg.KeysPath); err != nil {
+						t.Error(err)
+						return
+					}
+					if err := os.Mkdir(h.cfg.KeysPath, 0o700); err != nil {
+						t.Error(err)
+					}
+				})
 			}
 			h.lua.mu.Unlock()
 			request := h.do
@@ -185,6 +239,12 @@ func TestCommittedCreateReportsUnconfirmedKeyConsumption(t *testing.T) {
 			if err != nil || !data.Has("abcd") {
 				t.Fatalf("cold data: %v, %v", data, err)
 			}
+			if err := os.Remove(h.cfg.KeysPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(h.cfg.KeysPath, reservedKeys, 0o600); err != nil {
+				t.Fatal(err)
+			}
 			status, err := h.keys.Status()
 			if err != nil || status.OnetimeReservedCount != 1 {
 				t.Fatalf("outstanding reservation: %+v, %v", status, err)
@@ -202,5 +262,46 @@ func TestOperationLockIOFailureIsNotConflict(t *testing.T) {
 		`{"url":"https://8.8.8.8/lock-failure","code":"abcd"}`)
 	if resp.StatusCode != 500 || decodeBody(t, raw)["code"] != "write_failed" {
 		t.Fatalf("operation lock error: %d %s", resp.StatusCode, raw)
+	}
+}
+
+func TestDisconnectAfterCommitConsumesKey(t *testing.T) {
+	h := newHarness(t)
+	var cancelOnce sync.Once
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.lua.mu.Lock()
+	h.lua.onSet = func(string) { cancelOnce.Do(cancel) }
+	h.lua.mu.Unlock()
+	req := httptest.NewRequest(http.MethodPost, "/api/create", strings.NewReader(
+		`{"url":"https://8.8.8.8/committed","code":"dc01"}`)).WithContext(ctx)
+	req.Header.Set("X-Token", h.onetime)
+	req.Header.Set("Content-Type", "application/json")
+	finished := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		h.srv.Config.Handler.ServeHTTP(w, req)
+		finished <- w
+	}()
+	select {
+	case w := <-finished:
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"key_consumed":true`) {
+			t.Fatalf("disconnect response: %d %s", w.Code, w.Body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("committed request did not finish after disconnect")
+	}
+	data, err := store.New(h.cfg.PermPath, h.cfg.Site.TzOffset).Read()
+	if err != nil || !data.Has("dc01") {
+		t.Fatalf("committed record missing: %v %v", data, err)
+	}
+	status, err := h.keys.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range status.OnetimePool {
+		if item.Prefix == h.onetime[:8] && !item.Consumed {
+			t.Fatalf("one-time key was released after commit: %+v", item)
+		}
 	}
 }

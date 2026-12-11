@@ -58,7 +58,7 @@ go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.48.0
 | `linux-armv7` | `GOARCH=arm`、`GOARM=7` | tar.gz、deb、rpm | `armhf` | `armv7hl` |
 | `linux-arm64` | `GOARCH=arm64`、`GOARM64=v8.0` | tar.gz、deb、rpm | `arm64` | `aarch64` |
 
-所有目标均以 `CGO_ENABLED=0` 编译。完整发布生成 15 个运行包、1 个源码 ZIP 和 `SHA256SUMS.txt`。部分打包也生成源码 ZIP，校验清单按所选目标命名，例如 `SHA256SUMS-windows-amd64_linux-amd64.txt`。脚本保留各目标及源码包的展开目录。
+所有目标均以 `CGO_ENABLED=0` 编译。完整发布生成 15 个运行包和 1 个源码 ZIP。脚本保留各目标及源码包的展开目录。
 
 运行包包含 `bin/` 下的三个程序、默认配置、前端、Lua 后端、部署说明和许可证。运行包和源码包均包含空的 `backend/data/` 目录，源码 ZIP 按 `build.ps1` 中列出的路径收集文件。打包会复制源码树中的 `config/`，发布前请使用默认配置。
 
@@ -81,7 +81,7 @@ OPENRESTY_BIN=/path/to/nginx node --test tests/interop/openresty.test.cjs
 
 在 PowerShell 中先用 `$env:LUA_BIN` 或 `$env:OPENRESTY_BIN` 设置路径，再运行相应的 `node --test` 命令。未设置对应变量时，测试会显示跳过。LuaJIT 需要 `cjson.safe`，可通过 `LUA_CPATH` 补充模块搜索路径，例如 Linux 上的 `/path/to/openresty/lualib/?.so;;`。手工模式测试需要 OpenResty 或 LuaJIT 能访问支持 SHA3-256 和 SM3 的 OpenSSL `libcrypto`（1.1.1 或更高版本）。OpenResty 集成测试使用临时目录和本机随机端口，涉及 Linux `flock` 的用例在 Linux 上运行。
 
-## 核对版本与校验值
+## 核对程序版本
 
 在源码根目录或已解压的运行包根目录检查三个程序的版本。默认输出均应包含 `3.1.7_GitHub`。
 
@@ -95,21 +95,6 @@ OPENRESTY_BIN=/path/to/nginx node --test tests/interop/openresty.test.cjs
 .\bin\nurl-server.exe -version
 .\bin\nurl.exe -v
 .\bin\nurl-key.exe -v
-```
-
-在含归档文件及校验清单的发布目录中执行下列命令。若只打包了部分目标，将 `SHA256SUMS.txt` 换成对应的清单文件名。
-
-```sh
-sha256sum -c SHA256SUMS.txt
-```
-
-```powershell
-foreach ($line in Get-Content -LiteralPath 'SHA256SUMS.txt' -ErrorAction Stop) {
-    $expected, $file = $line -split '  ', 2
-    $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash
-    if ($actual -ine $expected) { throw "SHA-256 校验失败：$file" }
-    Write-Output "$file OK"
-}
 ```
 
 脚本生成的 `deb` 和 `rpm` 默认未签署 GPG 签名。配置和数据在运行时读取，首次部署按 [获取与部署](README.md#获取与部署) 设置域名并初始化。

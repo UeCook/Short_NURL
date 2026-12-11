@@ -116,7 +116,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 
 	return &fixture{
-		svc:     NewServices(cfg, hotClient),
+		svc:     NewServices(cfg, hotClient, authSvc),
 		cfg:     cfg,
 		lua:     lua,
 		ctx:     rRes.Ctx,

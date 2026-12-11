@@ -59,27 +59,27 @@ func (s *Services) DeleteContext(ctx context.Context, authCtx *auth.Context, cod
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, coldLockWait)
 	defer cancelWait()
-	_, err := store.WithBothLocksContext(ctx, waitCtx, s.Perm, s.Temp, func(all map[string]store.Data) (*store.TxResult, error) {
-		if all[tempPath].Has(code) {
+	_, err := store.WithTransaction(ctx, waitCtx, s.Perm, s.Temp, func(tx *store.Tx) (any, error) {
+		if tx.Has(tempPath, code) {
 			deletedType, writePath = "temp", tempPath
-		} else if all[permPath].Has(code) {
+		} else if tx.Has(permPath, code) {
 			deletedType, writePath = "perm", permPath
 		} else {
 			rejected = Error("not_found", "该短链不存在", 404)
-			return &store.TxResult{}, nil
+			return nil, nil
 		}
-		entry, ok := all[writePath].Entry(code)
+		_, ok := tx.Lookup(writePath, code)
 		if !ok {
 			rejected = Error("data_corrupted", "数据条目损坏", 500)
-			return &store.TxResult{}, nil
+			return nil, nil
 		}
-		deletedEntry = entry
+		deletedEntry = cloneEntry(tx, writePath, code)
 		var lockErr error
 		operationLock, lockErr = acquireOpLock(s.Perm.Path(), "code:"+code)
 		if lockErr != nil {
 			rejected = lockFailure(lockErr)
 		}
-		return &store.TxResult{}, nil
+		return nil, nil
 	})
 	if err != nil {
 		return deleteStoreError(ctx, err)
@@ -110,12 +110,16 @@ func (s *Services) DeleteContext(ctx context.Context, authCtx *auth.Context, cod
 
 	commitWait, cancelCommitWait := context.WithTimeout(ctx, coldLockWait)
 	defer cancelCommitWait()
-	_, err = store.WithBothLocksContext(ctx, commitWait, s.Perm, s.Temp, func(all map[string]store.Data) (*store.TxResult, error) {
-		delete(all[writePath], code)
-		if deletedType == "temp" {
-			store.CleanExpired(all[writePath])
+	_, err = store.WithTransaction(ctx, commitWait, s.Perm, s.Temp, func(tx *store.Tx) (any, error) {
+		if err := tx.Delete(writePath, code); err != nil {
+			return nil, err
 		}
-		return &store.TxResult{Write: []string{writePath}}, nil
+		if deletedType == "temp" {
+			if _, err := tx.CleanExpired(writePath); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
 	})
 	if err != nil {
 		return deleteStoreError(ctx, err)

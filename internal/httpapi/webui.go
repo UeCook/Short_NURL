@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/UeCook/Short_NURL/internal/auth"
@@ -144,7 +145,7 @@ func (st *requestState) writeAuthError(w http.ResponseWriter, reason string) {
 func (st *requestState) handleWebUICreate(w http.ResponseWriter, body []byte) {
 	params, ok := decodeParams(body)
 	if !ok {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelWebUI, http.StatusBadRequest, "bad_request", "无效的请求体")
 		return
 	}
@@ -155,24 +156,24 @@ func (st *requestState) handleWebUICreate(w http.ResponseWriter, body []byte) {
 func (st *requestState) handleWebUIDelete(w http.ResponseWriter, body []byte) {
 	params, ok := decodeParams(body)
 	if !ok {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelWebUI, http.StatusBadRequest, "bad_request", "无效的请求体")
 		return
 	}
 	code, isStr := params["code"].(string)
 	if !isStr {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelWebUI, http.StatusBadRequest, "invalid_code", "短链后缀必须为字符串")
 		return
 	}
 	code = strings.TrimSpace(code)
 	if code == "" {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelWebUI, http.StatusBadRequest, "missing_code", "缺少短链后缀")
 		return
 	}
 	if !regexpWebUICode.MatchString(code) {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelWebUI, http.StatusBadRequest, "invalid_code", "短链后缀格式无效")
 		return
 	}
@@ -185,37 +186,29 @@ func (st *requestState) handleWebUIStat(w http.ResponseWriter) {
 	st.respondBiz(w, channelWebUI, result)
 }
 
-// respondBiz 统一业务响应：失败释放预约，成功消费预约。
+// respondBiz 统一业务响应。创建请求的预约由业务层结算。
 func (st *requestState) respondBiz(w http.ResponseWriter, ch channel, result link.BizResponse) {
 	if !result.OK {
-		st.completeSilently(false)
 		status := result.HTTPStatus
 		if status == 0 {
 			status = http.StatusBadRequest
 		}
-		if result.Code == "api_busy" {
-			w.Header().Set("Retry-After", "1")
+		if result.Code == "api_busy" || result.Code == "queue_full" {
+			retryAfter := result.RetryAfter
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		}
 		writeError(w, ch, status, result.Code, result.Message)
 		return
 	}
-	if created, ok := result.Data.(link.CreateOK); ok && !st.completeOnetime(true) {
-		st.server.Log.Warn("[http] 短链已保存，一次性密钥消费未确认")
-		created.KeyConsumed = false
-		created.KeyConsumptionUnconfirmed = true
-		warning := "一次性密钥消费未确认，请勿重复使用该密钥。"
-		if created.Warning != nil {
-			warning = *created.Warning + warning
-		}
-		created.Warning = &warning
-		result.Data = created
-	}
 	writeJSON(w, http.StatusOK, result.Data)
 }
 
-// completeSilently 提交/释放一次性预约；失败仅记录（对齐 PHP 的 try/catch）。
-func (st *requestState) completeSilently(success bool) {
-	if !st.completeOnetime(success) {
+// releaseSilently 释放一次性预约；失败仅记录。
+func (st *requestState) releaseSilently() {
+	if !st.releaseOnetime() {
 		st.server.Log.Warn("[http] 无法完成一次性密钥状态更新")
 	}
 }

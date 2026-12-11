@@ -33,6 +33,7 @@ func TestCreateRejectsInvalidServiceCodeLengthBeforeLocking(t *testing.T) {
 
 func TestCreatePanicReleasesOperationLocks(t *testing.T) {
 	f := newFixture(t)
+	f.cfg.Batch.Enabled = false
 	client := f.svc.Hot
 	f.svc.Hot = nil
 	target := "https://8.8.8.8/create-panic"
