@@ -84,14 +84,15 @@ try {
             throw "Build failed: $platform"
         }
 
-        # Include license notices, runtime assets, and the empty data-directory placeholder.
-        $runtimePaths = @('LICENSE.txt', 'NOTICE.txt', 'README.md', 'BUILD.md', 'index.html', 'frontend', 'config', 'backend/lua', 'backend/data/.gitkeep', 'deploy/nginx', 'deploy/linux')
+        # Include license notices and runtime assets, then create an empty data directory.
+        $runtimePaths = @('LICENSE.txt', 'NOTICE.txt', 'README.md', 'BUILD.md', 'index.html', 'frontend', 'config', 'backend/lua', 'deploy/nginx', 'deploy/linux')
         foreach ($relativePath in $runtimePaths) {
             $source = Join-Path $projectRoot $relativePath
             $destination = Join-Path $packagePath $relativePath
             New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
             Copy-Item -LiteralPath $source -Destination $destination -Recurse
         }
+        New-Item -ItemType Directory -Path (Join-Path $packagePath 'backend/data') -Force | Out-Null
 
         if ($platform.StartsWith('windows-')) {
             $zipPath = Join-Path $outputRoot ($packageName + '.zip')
@@ -106,13 +107,14 @@ try {
     }
 
     # Package source from an explicit allowlist; never include live data, credentials, or build caches.
-    $sourcePaths = @('.gitignore', 'BUILD.md', 'LICENSE.txt', 'NOTICE.txt', 'README.md', 'build.ps1', 'go.mod', 'index.html', 'backend/lua', 'backend/data/.gitkeep', 'cmd', 'config', 'deploy', 'docs', 'frontend', 'internal', 'tests')
+    $sourcePaths = @('BUILD.md', 'LICENSE.txt', 'NOTICE.txt', 'README.md', 'build.ps1', 'go.mod', 'index.html', 'backend/lua', 'cmd', 'config', 'deploy', 'docs', 'frontend', 'internal', 'tests')
     foreach ($relativePath in $sourcePaths) {
         $source = Join-Path $projectRoot $relativePath
         $destination = Join-Path $sourcePackagePath $relativePath
         New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
         Copy-Item -LiteralPath $source -Destination $destination -Recurse
     }
+    New-Item -ItemType Directory -Path (Join-Path $sourcePackagePath 'backend/data') -Force | Out-Null
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $sourcePackagePath, $sourceZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $true
     )

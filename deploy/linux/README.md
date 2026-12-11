@@ -32,7 +32,7 @@ deb/rpm 采用完整目录 /opt/short-nurl，保持与便携包相同的结构�
       bin/nurl
       bin/nurl-key
       config/config.json
-      backend/data/.gitkeep
+      backend/data/
       backend/lua/
       frontend/
       deploy/
@@ -53,7 +53,7 @@ deb/rpm 采用完整目录 /opt/short-nurl，保持与便携包相同的结构�
 
 升级前停止自己运行的进程，并备份 config/config.json 和 backend/data/。deb/rpm 将配置标为配置项：deb 按 conffile 规则处理修改，rpm 使用 %config(noreplace)；出现配置冲突时保留自己的配置并检查新版本默认值。
 
-安装包只携带 backend/data/.gitkeep，不携带业务记录、密钥或内部令牌。没有删除运行数据的安装或卸载脚本。不要将不同架构或便携包与系统安装包混合覆盖。
+安装包创建空的 `backend/data/` 目录，不携带业务记录、密钥或内部令牌。没有删除运行数据的安装或卸载脚本。不要将不同架构或便携包与系统安装包混合覆盖。
 
 本次安装包未做 GPG 签名，使用发布目录的 SHA256SUMS.txt 核对下载完整性：
 
