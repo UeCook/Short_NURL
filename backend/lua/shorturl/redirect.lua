@@ -31,6 +31,9 @@ function M.go()
         target, lookup_err = require("shorturl.manual").lookup(code)
     elseif mode == "managed" then
         target = ngx.shared.su_url:get(code)
+        if target == nil and ngx.shared.su_meta:get("capacity_degraded") then
+            return guard.reject(503, 1)
+        end
     else
         return guard.reject(503, 1)
     end

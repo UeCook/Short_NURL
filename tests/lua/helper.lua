@@ -4,7 +4,7 @@ local M = {}
 function M.new()
     local env = { now = 1800000000, timers = {}, initial_timers = {}, logs = {}, response = {} }
     local function dictionary()
-        local dict = { values = {}, unsafe_writes = 0 }
+        local dict = { values = {}, safe_writes = 0, unsafe_writes = 0 }
         function dict:get(key)
             if self.get_hook then self.get_hook(key) end
             local item = self.values[key]
@@ -15,6 +15,7 @@ function M.new()
         end
         function dict:safe_set(key, value, ttl)
             if self.fail and self.fail(key, value) then return nil, "no memory" end
+            self.safe_writes = self.safe_writes + 1
             self.values[key] = { value = value, expires = ttl and ttl > 0 and env.now + ttl or nil }
             return true
         end

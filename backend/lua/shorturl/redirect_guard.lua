@@ -26,10 +26,16 @@ local function unavailable(reason)
 end
 
 local function increment(dict, key, ttl)
-    local added, err = dict:safe_add(key, 0, ttl)
-    if not added and err ~= "exists" then return nil, err end
-    -- 不传 incr 的初始值参数，改用 safe_add 创建计数，避免触发 LRU 淘汰。
-    return dict:incr(key, 1)
+    for _ = 1, 2 do
+        local added, err = dict:safe_add(key, 0, ttl)
+        if not added and err ~= "exists" then return nil, err end
+        -- 不传 incr 的初始值参数，改用 safe_add 创建计数，避免触发 LRU 淘汰。
+        local count, incr_err = dict:incr(key, 1)
+        if count ~= nil then return count end
+        -- 若键在 safe_add 返回 exists 与 incr 之间恰好过期，重试一次重建。
+        if incr_err ~= "not found" then return nil, incr_err end
+    end
+    return nil, "not found"
 end
 
 local function retry_after(dict, key)

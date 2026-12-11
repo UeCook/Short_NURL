@@ -66,15 +66,27 @@
       document.body.appendChild(overlay);
       requestAnimationFrame(function () { overlay.classList.add("visible"); });
 
-      overlay.addEventListener("click", function (e) {
-        var btn = e.target.closest("button");
-        if (!btn) return;
-        var action = btn.getAttribute("data-action");
+      var settled = false;
+      function finish(confirmed) {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener("keydown", onKeyDown);
         overlay.classList.remove("visible");
         setTimeout(function () {
           if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
         }, 220);
-        resolve(action === "confirm");
+        resolve(confirmed);
+      }
+
+      function onKeyDown(e) {
+        if (e.key === "Escape") finish(false);
+      }
+      document.addEventListener("keydown", onKeyDown);
+
+      overlay.addEventListener("click", function (e) {
+        var btn = e.target.closest("button");
+        if (!btn) return;
+        finish(btn.getAttribute("data-action") === "confirm");
       });
     });
   }
@@ -239,6 +251,9 @@
     if (!hotOk) {
       permText += "  \u26A0 仅冷存";
       tempText += "  \u26A0 仅冷存";
+    } else if (data.hot_capacity_degraded) {
+      permText += "  \u26A0 热存容量不足";
+      tempText += "  \u26A0 热存容量不足";
     }
 
     permEl.textContent = permText;
@@ -246,8 +261,10 @@
   }
 
   /* ── 创建短链 ──────────────────────────────────────────── */
+  var createInFlight = false;
   function handleCreate(e) {
     e.preventDefault();
+    if (createInFlight) return;
 
     var url = ($("#urlInput").value || "").trim();
     var code = ($("#codeInput").value || "").trim();
@@ -268,6 +285,7 @@
 
     var btn = $("#createBtn");
     if (!btn) { showToast("界面异常，请刷新页面", "error"); return; }
+    createInFlight = true;
     btn.disabled = true;
     btn.textContent = "创建中\u2026";
 
@@ -287,6 +305,7 @@
       })
       .catch(function (err) { showToast(err.message || "创建失败", "error"); })
       .finally(function () {
+        createInFlight = false;
         btn.disabled = false;
         btn.textContent = "创建短链";
       });
@@ -410,24 +429,35 @@
     var key = getManageKey();
     if (!key) { showToast("请输入 API Key", "error"); return; }
     if (deleteInFlight[code]) return;
+    // 在打开确认对话框前占位，避免连点弹出多个重叠对话框并发出重复删除请求。
+    deleteInFlight[code] = true;
     showConfirm("删除短链", '确定要删除短链 "' + code + '" 吗？此操作不可撤销。')
       .then(function (confirmed) {
-        if (!confirmed) return;
-        deleteInFlight[code] = true;
-        apiPost("/delete", { code: code, key: key })
+        if (!confirmed) {
+          delete deleteInFlight[code];
+          return;
+        }
+        var currentKey = getManageKey();
+        if (!currentKey) {
+          delete deleteInFlight[code];
+          showToast("请输入 API Key", "error");
+          return;
+        }
+        apiPost("/delete", { code: code, key: currentKey })
           .then(function (data) {
             if (data.synced === false) {
               showToast(data.warning || "冷记录已删除，但热存储未确认同步，原短链可能仍可访问", "error");
             } else {
               showToast("短链 " + code + " 已删除");
             }
-            refreshManageData().catch(function (err) {
+            refreshManageData(listOffset).catch(function (err) {
               showToast(err.message || "刷新失败", "error");
             });
           })
           .catch(function (err) { showToast(err.message || "删除失败", "error"); })
           .finally(function () { delete deleteInFlight[code]; });
-      });
+      })
+      .catch(function () { delete deleteInFlight[code]; });
   }
 
   function handleCopy(url) {
@@ -435,29 +465,67 @@
   }
 
   // 先取列表，认证成功后再取统计，避免一次错误确认并发产生两次失败计数。
-  // 任一请求失败时整体 reject，由调用方显示后端的逐级提示。
+  // 任一最新请求失败时整体 reject，由调用方显示后端的逐级提示；过期请求静默忽略（返回 false）。
   var refreshSeq = 0;
-  function refreshManageData() {
+  var listPageSize = 100;
+  var listOffset = 0;
+  var nextListOffset = null;
+
+  function updateListPager(offset, next) {
+    listOffset = offset;
+    nextListOffset = Number.isInteger(next) && next > offset ? next : null;
+    var pager = $("#listPager");
+    if (pager) pager.hidden = offset === 0 && nextListOffset === null;
+    var previous = $("#listPreviousBtn");
+    var forward = $("#listNextBtn");
+    if (previous) previous.disabled = offset === 0;
+    if (forward) forward.disabled = nextListOffset === null;
+  }
+
+  function refreshManageData(offset, pageOnly) {
+    offset = offset || 0;
     var seq = ++refreshSeq;
     var key = getManageKey();
-    if (!key) { renderStat(null); renderList(null, null); return Promise.resolve(); }
+    if (!key) {
+      renderStat(null);
+      renderList(null, null);
+      updateListPager(0, null);
+      return Promise.resolve(false);
+    }
 
     var listLoaded = false;
-    return apiGet("/list", key)
+    return apiGet("/list?limit=" + listPageSize + "&offset=" + offset, key)
       .then(function (data) {
-        if (seq !== refreshSeq) return;
+        if (seq !== refreshSeq) return false;
         renderList(data.permanent || [], data.temporary || []);
+        updateListPager(offset, data.next_offset);
         listLoaded = true;
+        if (pageOnly) return true;
         return apiGet("/stat", key)
-          .then(function (stat) { if (seq === refreshSeq) renderStat(stat); });
+          .then(function (stat) {
+            if (seq !== refreshSeq) return false;
+            renderStat(stat);
+            return true;
+          });
       })
       .catch(function (err) {
-        if (seq === refreshSeq) {
+        if (seq !== refreshSeq) return false;
+        if (!pageOnly) {
           renderStat(null);
-          if (!listLoaded) renderList(null, null);
+          if (!listLoaded) {
+            renderList(null, null);
+            updateListPager(0, null);
+          }
         }
         throw err;
       });
+  }
+
+  function changeListPage(offset) {
+    if (offset === null || offset === listOffset) return;
+    refreshManageData(offset, true).catch(function (err) {
+      showToast(err.message || "列表读取失败", "error");
+    });
   }
 
   /* ── 列表操作事件委托 ─────────────────────────────────── */
@@ -616,13 +684,25 @@
     var cachedClientH = 0;
     var cachedThumbH = 0;
 
+    function endDrag() {
+      if (!dragging) return;
+      dragging = false;
+      thumb.classList.remove("active");
+      document.body.style.userSelect = "";
+      document.body.style.webkitUserSelect = "";
+      scheduleHide();
+    }
+
     thumb.addEventListener("mousedown", function (e) {
       e.preventDefault();
+      var scrollH = document.documentElement.scrollHeight;
+      var clientH = document.documentElement.clientHeight;
+      if (scrollH <= clientH) return;
       dragging = true;
       startY = e.clientY;
       startScroll = document.documentElement.scrollTop;
-      cachedScrollH = document.documentElement.scrollHeight;
-      cachedClientH = document.documentElement.clientHeight;
+      cachedScrollH = scrollH;
+      cachedClientH = clientH;
       cachedThumbH = Math.max(30, cachedClientH * (cachedClientH / cachedScrollH));
       thumb.classList.add("active");
       document.body.style.userSelect = "none";
@@ -640,30 +720,28 @@
       update();
     });
 
-    document.addEventListener("mouseup", function () {
-      if (!dragging) return;
-      dragging = false;
-      thumb.classList.remove("active");
-      document.body.style.userSelect = "";
-      document.body.style.webkitUserSelect = "";
-      scheduleHide();
-    });
+    document.addEventListener("mouseup", endDrag);
+    window.addEventListener("blur", endDrag);
 
     // 触摸支持
     thumb.addEventListener("touchstart", function (e) {
+      if (!e.touches || e.touches.length === 0) return;
+      var scrollH = document.documentElement.scrollHeight;
+      var clientH = document.documentElement.clientHeight;
+      if (scrollH <= clientH) return;
       e.preventDefault();
       dragging = true;
       var touch = e.touches[0];
       startY = touch.clientY;
       startScroll = document.documentElement.scrollTop;
-      cachedScrollH = document.documentElement.scrollHeight;
-      cachedClientH = document.documentElement.clientHeight;
+      cachedScrollH = scrollH;
+      cachedClientH = clientH;
       cachedThumbH = Math.max(30, cachedClientH * (cachedClientH / cachedScrollH));
       thumb.classList.add("active");
     }, { passive: false });
 
     document.addEventListener("touchmove", function (e) {
-      if (!dragging) return;
+      if (!dragging || !e.touches || e.touches.length === 0) return;
       var touch = e.touches[0];
       var dy = touch.clientY - startY;
       var maxThumbTop = cachedClientH - cachedThumbH;
@@ -674,12 +752,8 @@
       update();
     }, { passive: true });
 
-    document.addEventListener("touchend", function () {
-      if (!dragging) return;
-      dragging = false;
-      thumb.classList.remove("active");
-      scheduleHide();
-    });
+    document.addEventListener("touchend", endDrag);
+    document.addEventListener("touchcancel", endDrag);
 
     // 点击轨道跳转
     track.addEventListener("click", function (e) {
@@ -772,11 +846,24 @@
 
     // 刷新按钮绑定
     var refreshBtn = $("#listRefreshBtn");
+    var previousBtn = $("#listPreviousBtn");
+    var nextBtn = $("#listNextBtn");
+    if (previousBtn) previousBtn.addEventListener("click", function () {
+      changeListPage(Math.max(0, listOffset - listPageSize));
+    });
+    if (nextBtn) nextBtn.addEventListener("click", function () {
+      changeListPage(nextListOffset);
+    });
     if (refreshBtn) {
       refreshBtn.addEventListener("click", function () {
+        if (!getManageKey()) {
+          refreshManageData();
+          showToast("请输入 API Key", "error");
+          return;
+        }
         refreshManageData()
-          .then(function () {
-            showToast("列表已刷新");
+          .then(function (refreshed) {
+            if (refreshed) showToast("列表已刷新");
           })
           .catch(function (err) {
             showToast(err.message || "刷新失败", "error");

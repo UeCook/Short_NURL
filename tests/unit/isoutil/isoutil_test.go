@@ -36,9 +36,20 @@ func TestFormatZone(t *testing.T) {
 }
 
 func TestFormatInvalid(t *testing.T) {
-	for _, tz := range []string{"", "08:00", "+8:00", "+24:00", "+12:60", "Nope/Zone"} {
+	for _, tz := range []string{"", "08:00", "+8:00", "+14:01", "-14:01", "+15:00", "+24:00", "+12:60", "Nope/Zone"} {
 		if _, err := Format(0, tz); err == nil {
 			t.Fatalf("expected error for tz %q", tz)
+		}
+		if err := NormalizeOffset(tz); err == nil {
+			t.Fatalf("expected NormalizeOffset error for tz %q", tz)
+		}
+	}
+	for _, valid := range []string{"+14:00", "-14:00", "+00:00"} {
+		if _, err := Format(0, valid); err != nil {
+			t.Fatalf("unexpected error for valid tz %q: %v", valid, err)
+		}
+		if err := NormalizeOffset(valid); err != nil {
+			t.Fatalf("unexpected NormalizeOffset error for valid tz %q: %v", valid, err)
 		}
 	}
 }

@@ -58,7 +58,7 @@ func TestLoadDefaultsAndResolve(t *testing.T) {
 	if cfg.Keys.TTLDays != 7 {
 		t.Fatalf("default lost: %+v", cfg.Keys)
 	}
-	if cfg.Quota.PermLimit != 10000 {
+	if cfg.Quota != (Quota{PermLimit: 10000, TempLimit: 500, SvcPermLimit: 10000, SvcTempLimit: 500}) || cfg.QuotaTotal() != 10500 {
 		t.Fatalf("default lost: %+v", cfg.Quota)
 	}
 	if len(cfg.Codes.ReservedCodes) != 8 {

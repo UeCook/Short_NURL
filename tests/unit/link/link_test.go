@@ -167,7 +167,7 @@ func TestQuotaExceeded(t *testing.T) {
 
 func TestConfigCapacityGuard(t *testing.T) {
 	f := newFixture(t)
-	f.cfg.Quota.PermLimit = 30000
+	f.cfg.Quota.PermLimit = config.MaxQuotaTotal
 	f.cfg.Quota.SvcPermLimit = 1
 	res := f.svc.Create(f.ctx, map[string]any{"url": "https://example.com/x"})
 	if res.OK || res.Code != "config_error" || res.HTTPStatus != 500 {

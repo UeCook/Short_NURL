@@ -63,7 +63,8 @@ async function start(mode, missing = false, sweepInterval = 3600) {
   const prefix = `${unix(temp)}/`;
   const workers = process.platform === 'win32' ? 1 : 2;
   const threaded = mode === 'manual' && process.platform === 'linux';
-  const config = `worker_processes ${workers};
+  const config = `${process.getuid?.() === 0 ? 'user root;' : ''}
+worker_processes ${workers};
 ${threaded ? 'thread_pool shorturl_manual threads=1 max_queue=16;' : ''}
 error_log logs/error.log notice;
 pid logs/nginx.pid;
@@ -174,10 +175,13 @@ test('shipped manual configuration and managed Nginx examples pass nginx -t', {
       .replace('listen 80;', listen);
     const manual = process.platform === 'linux' ? manualTemplate : manualTemplate
       .replace(/^thread_pool .*\r?\n/m, '').replace(/^\s*options\.thread_pool = .*\r?\n/m, '\n');
-    const snippets = [...fs.readFileSync(path.join(root, 'deploy/nginx/nginx.md'), 'utf8')
+    const snippets = [...fs.readFileSync(path.join(root, 'docs/02/08.mdx'), 'utf8')
       .matchAll(/```nginx[^\n]*\n([\s\S]*?)```/g)].map(match => replace(match[1]));
     assert.equal(snippets.length, 2);
-    const managed = `events {}\nhttp {\n${snippets[0]}\nserver { ${listen}\n${snippets[1]}\n}\n}`;
+    assert.match(snippets[0], /^\s*http\s*\{/);
+    assert.match(snippets[0], /\}\s*$/);
+    const managed = 'events {}\n' + snippets[0].replace(/\}\s*$/,
+      `server { ${listen}\n${snippets[1]}\n}\n}`);
     for (const [name, config] of [['manual', manual], ['managed', managed]]) {
       const file = path.join(temp, `${name}.conf`);
       fs.writeFileSync(file, config);
@@ -319,6 +323,12 @@ test('real OpenResty: managed cold load and authenticated hot updates stay compa
     assert.equal(JSON.parse(fs.readFileSync(app.permPath, 'utf8')).d.abc.url, 'https://example.com/old');
     result = await app.request('/internal/set', { method: 'POST', body: {} });
     assert.equal(result.status, 403);
+    result = await app.request('/internal/set', { method: 'POST', headers: {
+      'Content-Type': 'application/json', 'LPA-Key': 'local-test-token',
+    }, body: { code: 'exp1', url: 'https://example.com/expired', ttl: 10,
+      exp_str: '2000-01-01T00:00:00+00:00' } });
+    assert.equal(result.status, 409, result.body);
+    assert.equal((await app.request('/exp1')).status, 404);
     t.diagnostic('Managed mode keeps its mutation/hot-sync path; manual polling does not overwrite hot updates.');
   } catch (error) { t.diagnostic(app.log().slice(-14000)); throw error; }
   finally { await app.close(); }

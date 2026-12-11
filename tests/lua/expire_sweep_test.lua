@@ -41,7 +41,8 @@ expiry:set("same", "0")
 urls:set("mut", "https://example.com/in-progress", 0)
 meta:set("mutation:mut", 1, 120)
 
-local before = urls.unsafe_writes
+local before = urls.safe_writes
+local unsafe = urls.unsafe_writes
 sweep.run(false)
 assert(urls:get("url") == nil and expiry:get("exp-a") == nil)
 assert(urls:get("exp") == nil)
@@ -49,7 +50,8 @@ assert(urls:get("drift") == "https://example.com/new")
 assert(urls:get("fresh") == "https://example.com/fresh")
 assert(expiry:get("keep") == future and urls:ttl("keep") == 300)
 assert(urls:get("mut") == "https://example.com/in-progress")
-assert(urls.unsafe_writes == before + 3, "avoid rewriting an unchanged entry")
+assert(urls.safe_writes == before + 3, "avoid rewriting an unchanged entry")
+assert(urls.unsafe_writes == unsafe, "reconciliation must not evict existing links")
 assert(meta:get("perm_count") == 3 and meta:get("temp_count") == 1)
 
 write(temp, false)

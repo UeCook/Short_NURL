@@ -658,6 +658,12 @@ input[type="password"] {
 }
 
 /* ── 短链列表项 ────────────────────────────────────────── */
+.list-pager:not([hidden]) {
+  display: flex;
+  justify-content: space-between;
+  padding: 0.75rem;
+}
+
 .url-list-empty {
   text-align: center;
   padding: 2.5rem 1rem;

@@ -5,6 +5,7 @@ local cjson = require "cjson.safe"
 local config = require "shorturl.config"
 local time_util = require "shorturl.util.time"
 local url_util = require "shorturl.util.url"
+local cold_data = require "shorturl.cold_data"
 local M = {}
 
 local options, timer_registered
@@ -39,16 +40,6 @@ local function ready(dict)
     return current ~= nil and options ~= nil
         and current.perm_path == options.perm_path
         and current.temp_path == options.temp_path
-end
-
-local function read_file(path, limit)
-    local f, err = io.open(path, "rb")
-    if not f then return nil, "cannot read " .. path .. ": " .. tostring(err) end
-    local raw, read_err = f:read(limit + 1)
-    f:close()
-    if not raw or raw == "" then return nil, "empty/unreadable file: " .. path .. ": " .. tostring(read_err) end
-    if #raw > limit then return nil, "file exceeds byte limit: " .. path end
-    return raw
 end
 
 local function decode(raw, kind)
@@ -99,7 +90,7 @@ local function validate(perm, temp, max_entries)
             end
             if expires == 0 or expires > now then
                 -- 将 URL 与绝对到期时间打包在同一个值中。查找时直接读共享字典即可。
-                entries[code] = string.format("%.0f\n%s", expires, entry.url)
+                entries[code] = { expires, entry.url }
                 codes[#codes + 1] = code
                 counts[kind] = counts[kind] + 1
             end
@@ -148,10 +139,10 @@ local function publish(dict, opts, owner)
     -- 读取数据前先确认可用的摘要算法。旧配置缺少加载入口时，采用内置入口。
     local load_hashes = config.manual_load_hashes or require("shorturl.hashv.init").load
     local fingerprint = load_hashes()
-    local perm_raw, err = read_file(opts.perm_path, opts.max_file_bytes)
+    local perm_raw, err = cold_data.read_file(opts.perm_path, opts.max_file_bytes)
     if not perm_raw then error(err) end
     local temp_raw
-    temp_raw, err = read_file(opts.temp_path, opts.max_file_bytes)
+    temp_raw, err = cold_data.read_file(opts.temp_path, opts.max_file_bytes)
     if not temp_raw then error(err) end
     -- 文件摘要及装载配置均匹配时，可沿用当前快照。
     local candidate_fingerprint = fingerprint(perm_raw, temp_raw)
@@ -166,6 +157,7 @@ local function publish(dict, opts, owner)
     if not perm then error(err) end
     temp, err = decode(temp_raw, "temp")
     if not temp then error(err) end
+    perm_raw, temp_raw = nil, nil
     local snapshot
     snapshot, err = validate(perm, temp, opts.max_entries)
     if not snapshot then error(err) end
@@ -181,7 +173,8 @@ local function publish(dict, opts, owner)
         -- 先写短码清单，以便装载中断后按清单清除候选代数据。
         write(dict, "index:" .. generation, assert(cjson.encode(snapshot.codes)))
         for _, code in ipairs(snapshot.codes) do
-            write(dict, data_key(generation, code), snapshot.entries[code])
+            local entry = snapshot.entries[code]
+            write(dict, data_key(generation, code), string.format("%.0f\n%s", entry[1], entry[2]))
         end
         if dict:get("reload_lock") ~= owner then error("reload lock expired before commit") end
         local next_active = {
@@ -268,10 +261,10 @@ function M.start(opts)
     if type(opts.interval) ~= "number" or opts.interval ~= opts.interval
         or opts.interval < 0.1 or opts.interval > 3600
         or type(opts.max_file_bytes) ~= "number" or opts.max_file_bytes < 1
-        or opts.max_file_bytes > 64 * 1024 * 1024
+        or opts.max_file_bytes > cold_data.max_file_bytes
         or opts.max_file_bytes ~= math.floor(opts.max_file_bytes)
         or type(opts.max_entries) ~= "number" or opts.max_entries < 1
-        or opts.max_entries > 30000 or opts.max_entries ~= math.floor(opts.max_entries)
+        or opts.max_entries > cold_data.max_entries or opts.max_entries ~= math.floor(opts.max_entries)
         or type(opts.perm_path) ~= "string" or type(opts.temp_path) ~= "string"
         or opts.perm_path == "" or opts.temp_path == ""
         or opts.perm_path == opts.temp_path
@@ -279,7 +272,6 @@ function M.start(opts)
         ngx.log(ngx.ERR, "ShortURL: invalid manual storage configuration")
         return false
     end
-    options = opts
     if opts.thread_pool and not ngx.run_worker_thread then
         ngx.log(ngx.ERR, "ShortURL: manual thread pool requires OpenResty with worker thread support")
         return false
@@ -289,6 +281,7 @@ function M.start(opts)
         ngx.log(ngx.ERR, "ShortURL: manual timer registration failed: ", tostring(err))
         return false
     end
+    options = opts
     timer_registered = true
     if not opts.thread_pool then
         ngx.log(ngx.WARN, "ShortURL: manual refresh runs synchronously in the timer without a thread pool")

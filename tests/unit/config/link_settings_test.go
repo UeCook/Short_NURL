@@ -20,7 +20,10 @@ func TestLoadRejectsInvalidLinkSettings(t *testing.T) {
 		want   string
 	}
 	tests := []testCase{
-		{"quota-over-limit", func(c *config.Config) { c.Quota.PermLimit = 19001 }, "总容量超过 30000"},
+		{"quota-over-limit", func(c *config.Config) {
+			c.Quota.PermLimit = 20000
+			c.Quota.SvcTempLimit = 10001
+		}, "总容量超过 30000"},
 	}
 	for _, length := range []int{-1, 0, 1, 3, 6, 1000000} {
 		tests = append(tests, testCase{
@@ -58,7 +61,7 @@ func TestLoadAcceptsLinkSettingBoundaries(t *testing.T) {
 			cfg.Site.Domain = "http://127.0.0.1:38127"
 			cfg.Server.Listen = "127.0.0.1:38127"
 			cfg.Codes.SvcCodeLength = length
-			cfg.Quota.PermLimit = 19000
+			cfg.Quota = config.Quota{PermLimit: 20000, TempLimit: 10000, SvcPermLimit: 20000, SvcTempLimit: 10000}
 			raw, err := json.Marshal(cfg)
 			if err != nil {
 				t.Fatal(err)

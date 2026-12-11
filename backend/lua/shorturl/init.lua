@@ -19,31 +19,12 @@ local expire_sweep = require "shorturl.expire_sweep"
 local su_config = require "shorturl.config"
 local runtime = require "shorturl.runtime"
 local cold_lock = require "shorturl.cold_lock"
+local cold_data = require "shorturl.cold_data"
 
 local M = {}
 -- 仅在当前工作进程有效。重载会重置此标志，共享字典里的 inited 则可保留。
 local timer_registered = false
-local managed_snapshot_version = 2
-
---- 读取 JSON 文件并检查根对象是否包含 d 表。
--- @param path string 文件路径。
--- @return table|nil 根对象。失败时返回 nil 和错误信息。
-local function load_json(path)
-    local f, open_err = io.open(path, "r")
-    if not f then
-        return nil, open_err or "open failed"
-    end
-    local content = f:read("*a")
-    f:close()
-    if not content or content == "" then
-        return nil, "empty file"
-    end
-    local data, err = cjson.decode(content)
-    if not data or type(data) ~= "table" or type(data.d) ~= "table" then
-        return nil, err or "invalid structure"
-    end
-    return data
-end
+local managed_snapshot_version = 3
 
 --- 文件不存在时，写入空的 JSON 数据结构。
 -- @param path string 文件路径。
@@ -111,15 +92,17 @@ local function load_managed_snapshot(perm_path, temp_path, tz)
     local perm_count = 0
     local temp_count = 0
 
-    local perm_data, perm_err = load_json(perm_path)
-    local temp_data, temp_err = load_json(temp_path)
+    local perm_data, temp_data, load_err = cold_data.load_pair(perm_path, temp_path)
     if not perm_data or not temp_data then
-        ngx.log(ngx.ERR, "ShortURL: cold start aborted: ", perm_err or "", " ", temp_err or "")
+        ngx.log(ngx.ERR, "ShortURL: cold start aborted: ", load_err or "")
         return false
     end
 
     su_url:flush_all()
     su_exp:flush_all()
+    su_url:flush_expired(0)
+    su_exp:flush_expired(0)
+    local capacity_degraded = false
 
     local function store_entry(code, url, ttl, exp_str)
         if type(code) ~= "string" or type(url) ~= "string" or url == "" then
@@ -131,22 +114,28 @@ local function load_managed_snapshot(perm_path, temp_path, tz)
                     " reason=", tostring(reason))
             return false
         end
-        local ok_url, err_url = su_url:set(code, url, ttl)
+        local ok_url, err_url = su_url:safe_set(code, url, ttl)
         if not ok_url then
-            ngx.log(ngx.ERR, "ShortURL: su_url:set failed code=", code, " err=", tostring(err_url))
+            if not capacity_degraded then
+                ngx.log(ngx.ERR, "ShortURL: su_url capacity exhausted: ", tostring(err_url))
+            end
+            capacity_degraded = true
             return false
         end
 
-        local ok_exp, err_exp = su_exp:set(code, exp_str, 0)
+        local ok_exp, err_exp = su_exp:safe_set(code, exp_str, 0)
         if not ok_exp then
             su_url:delete(code)
-            ngx.log(ngx.ERR, "ShortURL: su_exp:set failed code=", code, " err=", tostring(err_exp))
+            if not capacity_degraded then
+                ngx.log(ngx.ERR, "ShortURL: su_exp capacity exhausted: ", tostring(err_exp))
+            end
+            capacity_degraded = true
             return false
         end
         return true
     end
 
-    for code, entry in pairs(perm_data.d) do
+    for code, entry in pairs(perm_data) do
         if type(code) == "string" and type(entry) == "table" and type(entry.url) == "string" then
             if store_entry(code, entry.url, 0, "0") then
                 perm_count = perm_count + 1
@@ -156,7 +145,7 @@ local function load_managed_snapshot(perm_path, temp_path, tz)
         end
     end
 
-    for code, entry in pairs(temp_data.d) do
+    for code, entry in pairs(temp_data) do
         if type(code) == "string" and type(entry) == "table" and type(entry.url) == "string" then
             local t = entry.t
             if type(t) == "string" and t ~= "0" then
@@ -164,8 +153,12 @@ local function load_managed_snapshot(perm_path, temp_path, tz)
                 if exp_epoch then
                     local remaining = exp_epoch - now_epoch
                     if remaining > 0 then
+                        local was_perm = su_exp:get(code) == "0"
                         if store_entry(code, entry.url, remaining, t) then
                             temp_count = temp_count + 1
+                        end
+                        if was_perm and (su_exp:get(code) ~= "0" or not su_url:get(code)) then
+                            perm_count = perm_count - 1
                         end
                     end
                 end
@@ -177,6 +170,7 @@ local function load_managed_snapshot(perm_path, temp_path, tz)
 
     su_meta:set("perm_count", perm_count)
     su_meta:set("temp_count", temp_count)
+    su_meta:set("capacity_degraded", capacity_degraded)
 
     -- 版本变化时从冷库重建，淘汰旧版本可能留下的仅热存储记录。
     su_meta:set("inited", managed_snapshot_version)
@@ -200,6 +194,7 @@ local function init_managed()
         M.init_worker()
         return true
     end
+    if su_meta:get("cold_retry") then return false end
 
     local ok, ready = cold_lock.with(perm_path, temp_path, true, function()
         if su_meta:get("inited") == managed_snapshot_version
@@ -207,8 +202,11 @@ local function init_managed()
            and su_meta:get("temp_path") == temp_path then
             return true
         end
+        if su_meta:get("cold_retry") then return false end
         su_meta:delete("inited")
-        return load_managed_snapshot(perm_path, temp_path, tz)
+        local loaded = load_managed_snapshot(perm_path, temp_path, tz)
+        if not loaded then su_meta:safe_set("cold_retry", true, 2) end
+        return loaded
     end)
     if not ok then
         if ready ~= "busy" then ngx.log(ngx.ERR, "ShortURL: cold start lock failed: ", ready) end

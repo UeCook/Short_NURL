@@ -7,6 +7,18 @@ local url_util = require "shorturl.util.url"
 
 local M = {}
 
+local function restore_url(dict, code, old_url, old_exp)
+    local ttl = 0
+    if old_url and old_exp and old_exp ~= "0" then
+        local epoch = time_util.parse_iso8601(old_exp)
+        ttl = epoch and epoch - ngx.time() or -1
+        if ttl <= 0 then old_url = nil end
+    end
+    if not old_url or not old_exp or not dict:safe_set(code, old_url, ttl) then
+        dict:delete(code)
+    end
+end
+
 function M.handle()
     ngx.req.read_body()
     local body = ngx.req.get_body_data()
@@ -110,6 +122,7 @@ function M.handle()
     if exp_epoch then
         ttl = math.min(ttl, exp_epoch - ngx.time())
         if ttl <= 0 then
+            ngx.status = 409
             ngx.header["Content-Type"] = "application/json"
             ngx.say('{"error":"temporary link expired"}')
             return ngx.exit(409)
@@ -122,65 +135,61 @@ function M.handle()
     local su_meta = ngx.shared.su_meta
 
     -- Go 在同步热存储和提交冷存储期间持有该短码的操作锁。
-    -- 只有新增的热存储条目才增加计数。重试会覆盖同一短码。
-    local is_new = (su_url:get(code) == nil)
-
-    -- su_url 使用共享字典的 TTL 自动过期，过期后短链返回 404。
-    -- su_exp 的 TTL 为 0，避免清理任务运行前元数据已自动过期，导致漏减 temp_count。
-    -- 保存旧值用于回滚（覆盖写入时 su_exp:set 失败不能删除原有有效条目）
+    -- 单次读取旧值，避免 su_url 在判重与备份之间过期导致状态不一致；
+    -- 同时结合 su_exp 判断旧计数归属（临时条目过期后 su_exp 仍保留至 sweep，避免重复递增或跨类型漂移）。
     local old_url = su_url:get(code)
     local old_exp = su_exp:get(code)
+    local had_entry = (old_url ~= nil or old_exp ~= nil)
+    local old_count_key = nil
+    if old_exp ~= nil then
+        old_count_key = (old_exp == "0") and "perm_count" or "temp_count"
+    end
 
-    local ok, err, forcible = su_url:set(code, url, ttl)
+    local ok, err = su_url:safe_set(code, url, ttl)
     if not ok then
-        ngx.log(ngx.ERR, "ShortURL: su_url:set failed for code=", code, " err=", tostring(err))
+        if old_url and su_url:get(code) == nil then
+            restore_url(su_url, code, old_url, old_exp)
+        end
+        su_meta:set("capacity_degraded", true)
+        ngx.log(ngx.ERR, "ShortURL: su_url:safe_set failed for code=", code, " err=", tostring(err))
         ngx.status = 500
         ngx.header["Content-Type"] = "application/json"
         ngx.say('{"error":"shared dict write failed"}')
         ngx.exit(500)
         return
     end
-    if forcible then
-        ngx.log(ngx.ERR, "ShortURL: su_url:set forcible eviction for code=", code,
-                " — shared dict 可能空间不足，计数可能漂移，等待 sweep 修正")
-    end
 
-    local ok2, err2, exp_forcible = su_exp:set(code, exp_str, 0)
+    local ok2, err2 = su_exp:safe_set(code, exp_str, 0)
     if not ok2 then
-        -- 回滚：恢复旧值（如果是新条目则删除，如果是覆盖写入则恢复原值和旧 TTL）
-        if old_url ~= nil then
-            -- 计算旧条目的剩余 TTL（而非使用本次写入的 ttl）
-            local old_ttl = 0
-            if old_exp and old_exp ~= "0" then
-                local old_epoch = time_util.parse_iso8601(old_exp)
-                if old_epoch then
-                    old_ttl = math.max(1, old_epoch - ngx.time())
-                end
-            end
-            su_url:set(code, old_url, old_ttl)
-        else
+        restore_url(su_url, code, old_url, old_exp)
+        if old_exp and su_exp:get(code) == nil and not su_exp:safe_set(code, old_exp, 0) then
             su_url:delete(code)
         end
-        if old_exp ~= nil then
-            su_exp:set(code, old_exp, 0)
-        end
-        ngx.log(ngx.ERR, "ShortURL: su_exp:set failed for code=", code, " err=", tostring(err2))
+        su_meta:set("capacity_degraded", true)
+        ngx.log(ngx.ERR, "ShortURL: su_exp:safe_set failed for code=", code, " err=", tostring(err2))
         ngx.status = 500
         ngx.header["Content-Type"] = "application/json"
         ngx.say('{"error":"su_exp write failed"}')
         return ngx.exit(500)
     end
-    if exp_forcible then
-        ngx.log(ngx.ERR, "ShortURL: su_exp:set forcible eviction for code=", code,
-                " — eviction recovery will rebuild entries from cold storage")
-    end
 
-    -- 仅在新增条目时更新计数。
-    if is_new then
-        local count_key = (ttl == 0) and "perm_count" or "temp_count"
-        local new_val, err = su_meta:incr(count_key, 1, 0)
+    -- 按真实状态变更维护计数：新增 +1；跨类型覆盖时旧类型 -1（地板 0）且新类型 +1；同类型覆盖/过期复用不重复递增。
+    local new_count_key = (ttl == 0) and "perm_count" or "temp_count"
+    if not had_entry then
+        local new_val, incr_err = su_meta:incr(new_count_key, 1, 0)
         if not new_val then
-            ngx.log(ngx.WARN, "ShortURL: create incr failed for ", count_key, ": ", tostring(err))
+            ngx.log(ngx.WARN, "ShortURL: create incr failed for ", new_count_key, ": ", tostring(incr_err))
+        end
+    elseif old_count_key and old_count_key ~= new_count_key then
+        local dec_val, dec_err = su_meta:incr(old_count_key, -1, 0)
+        if not dec_val then
+            ngx.log(ngx.WARN, "ShortURL: overwrite decr failed for ", old_count_key, ": ", tostring(dec_err))
+        elseif dec_val < 0 then
+            su_meta:set(old_count_key, 0)
+        end
+        local new_val, incr_err = su_meta:incr(new_count_key, 1, 0)
+        if not new_val then
+            ngx.log(ngx.WARN, "ShortURL: overwrite incr failed for ", new_count_key, ": ", tostring(incr_err))
         end
     end
 

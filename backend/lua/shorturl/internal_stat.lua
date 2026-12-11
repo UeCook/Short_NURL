@@ -17,7 +17,8 @@ function M.handle()
     ngx.header["Content-Type"] = "application/json"
     ngx.say(cjson.encode({
         perm_count = perm_count,
-        temp_count = temp_count
+        temp_count = temp_count,
+        capacity_degraded = su_meta:get("capacity_degraded") == true
     }))
     ngx.exit(200)
 end
