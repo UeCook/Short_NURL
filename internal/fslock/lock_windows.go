@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -75,7 +76,12 @@ func acquire(path string, blocking bool) (Unlock, error) {
 }
 
 func makeUnlock(h syscall.Handle) Unlock {
+	var once sync.Once
+	var err error
 	return func() error {
-		return syscall.CloseHandle(h)
+		once.Do(func() {
+			err = syscall.CloseHandle(h)
+		})
+		return err
 	}
 }

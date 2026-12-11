@@ -41,9 +41,13 @@ func (st *requestState) serveHeadless(w http.ResponseWriter) {
 		writeError(w, channelHeadless, 430, "data_inaccessible", "数据文件不可访问，请检查文件权限")
 		return
 	}
-	body, tooLarge := st.readBody()
+	body, tooLarge, readErr := st.readBody()
 	if tooLarge {
 		writeError(w, channelHeadless, http.StatusRequestEntityTooLarge, "payload_too_large", "请求体过大")
+		return
+	}
+	if readErr != nil {
+		st.writeBodyReadError(w, channelHeadless, readErr)
 		return
 	}
 
@@ -86,7 +90,7 @@ func (st *requestState) serveHeadless(w http.ResponseWriter) {
 	case "delete":
 		st.handleHeadlessDelete(w, body)
 	case "list":
-		st.respondBiz(w, channelHeadless, st.server.Links.ListGrouped(st.authCtx))
+		st.handleList(w)
 	case "stat":
 		st.respondBiz(w, channelHeadless, st.server.Links.Stat(st.authCtx))
 	case "get":

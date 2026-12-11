@@ -23,7 +23,8 @@ func (s *Services) DeleteContext(ctx context.Context, authCtx *auth.Context, cod
 	if authCtx.KeyType == "onetime" {
 		return Error("onetime_forbidden", "一次性密钥无权进行短链管理", 403)
 	}
-	if isEmptyPHP(trimSpace(code)) {
+	code = trimSpace(code)
+	if isEmptyPHP(code) {
 		return Error("missing_code", "缺少短链后缀", 400)
 	}
 	code = lower(code)

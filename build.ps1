@@ -4,7 +4,7 @@ param(
     [ValidateSet('windows-386', 'windows-amd64', 'windows-arm64', 'linux-386', 'linux-amd64', 'linux-armv7', 'linux-arm64')]
     [string[]]$Target = @('windows-386', 'windows-amd64', 'windows-arm64', 'linux-386', 'linux-amd64', 'linux-armv7', 'linux-arm64'),
     [ValidatePattern('^[0-9A-Za-z][0-9A-Za-z._-]*$')]
-    [string]$Version = '3.1.4_GitHub',
+    [string]$Version = '3.1.7_GitHub',
     [string]$OutputDir = '',
     [string]$NfpmPath = 'nfpm',
     [string]$Maintainer = ''
@@ -106,7 +106,7 @@ try {
     }
 
     # Package source from an explicit allowlist; never include live data, credentials, or build caches.
-    $sourcePaths = @('.gitignore', 'BUILD.md', 'LICENSE.txt', 'NOTICE.txt', 'README.md', 'build.ps1', 'go.mod', 'index.html', 'backend/lua', 'backend/data/.gitkeep', 'cmd', 'config', 'deploy', 'frontend', 'internal', 'tests')
+    $sourcePaths = @('.gitignore', 'BUILD.md', 'LICENSE.txt', 'NOTICE.txt', 'README.md', 'build.ps1', 'go.mod', 'index.html', 'backend/lua', 'backend/data/.gitkeep', 'cmd', 'config', 'deploy', 'docs', 'frontend', 'internal', 'tests')
     foreach ($relativePath in $sourcePaths) {
         $source = Join-Path $projectRoot $relativePath
         $destination = Join-Path $sourcePackagePath $relativePath

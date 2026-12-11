@@ -20,7 +20,7 @@ import (
 	"github.com/UeCook/Short_NURL/internal/httpguard"
 )
 
-var version = "3.1.4_GitHub"
+var version = "3.1.7_GitHub"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -178,16 +178,15 @@ func resolveKey(arg, file *string, fromStdin bool) (string, error) {
 	return strings.TrimSpace(os.Getenv("NURL_KEY")), nil
 }
 
-// responseSizeLimit 返回单次响应允许读入内存的最大字节数（默认 8 MiB），
+// responseSizeLimit 返回单次响应允许读取的最大字节数，
 // 可用 NURL_MAX_RESPONSE_BYTES 覆盖（1024 ~ 1 GiB）。
-func responseSizeLimit() int64 {
-	const def int64 = 8 << 20
+func responseSizeLimit(defaultLimit int64) int64 {
 	if v := strings.TrimSpace(os.Getenv("NURL_MAX_RESPONSE_BYTES")); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 1024 && n <= 1<<30 {
 			return n
 		}
 	}
-	return def
+	return defaultLimit
 }
 
 func loadDomain() (string, error) {
@@ -222,17 +221,27 @@ func extractValue(args []string, flag string) *string {
 var flagLikeRe = regexp.MustCompile(`^-[a-zA-Z]`)
 
 func apiRequest(domain, key, method, path string, body any, insecure bool) (map[string]any, error) {
+	var result map[string]any
+	err := withAPIResponse(domain, key, method, path, body, insecure, func(resp *http.Response) error {
+		var err error
+		result, err = readAPIResponse(resp)
+		return err
+	})
+	return result, err
+}
+
+func withAPIResponse(domain, key, method, path string, body any, insecure bool, consume func(*http.Response) error) error {
 	var reader io.Reader
 	if method == http.MethodPost && body != nil {
 		payload, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		reader = bytes.NewReader(payload)
 	}
 	req, err := http.NewRequest(method, domain+path, reader)
 	if err != nil {
-		return nil, fmt.Errorf("cURL 初始化失败")
+		return fmt.Errorf("cURL 初始化失败")
 	}
 	req.Header.Set("X-Headless-Token", key)
 	req.Header.Set("Content-Type", "application/json")
@@ -240,6 +249,7 @@ func apiRequest(domain, key, method, path string, body any, insecure bool) (map[
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
 	}
+	defer transport.CloseIdleConnections()
 	if insecure {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
@@ -253,11 +263,14 @@ func apiRequest(domain, key, method, path string, body any, insecure bool) (map[
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("cURL 错误：%s", err.Error())
+		return fmt.Errorf("cURL 错误：%s", err.Error())
 	}
 	defer resp.Body.Close()
-	// 响应大小有上限：避免被控制的服务端或中间人用超大响应耗尽客户端内存（F-05 修复）。
-	limit := responseSizeLimit()
+	return consume(resp)
+}
+
+func readAPIResponse(resp *http.Response) (map[string]any, error) {
+	limit := responseSizeLimit(8 << 20)
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("读取响应失败：%s", err.Error())
@@ -267,7 +280,7 @@ func apiRequest(domain, key, method, path string, body any, insecure bool) (map[
 	}
 
 	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil {
+	if err := json.Unmarshal(raw, &data); err != nil || data == nil {
 		return nil, fmt.Errorf("响应解析失败 (HTTP %d)", resp.StatusCode)
 	}
 	if resp.StatusCode >= 400 {
@@ -291,51 +304,6 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func doList(domain, key string, insecure bool) error {
-	result, err := apiRequest(domain, key, http.MethodGet, "/headless/api/list", nil, insecure)
-	if err != nil {
-		return err
-	}
-
-	permanent, permOK := toMaps(result["permanent"])
-	temporary, tempOK := toMaps(result["temporary"])
-	if !permOK || !tempOK {
-		return fmt.Errorf("列表响应结构无效：需要 permanent 和 temporary 数组")
-	}
-
-	fmt.Println("短链列表")
-	fmt.Println(strings.Repeat("─", 60))
-	fmt.Println()
-
-	fmt.Printf("永久短链（%d 条）：\n", len(permanent))
-	if len(permanent) == 0 {
-		fmt.Println("  （空）")
-	} else {
-		for i, item := range permanent {
-			fmt.Printf("  %d. %s  →  %s\n", i+1, str(item["id"]), str(item["url"]))
-			fmt.Printf("     %s\n", str(item["lurl"]))
-		}
-	}
-	fmt.Println()
-
-	fmt.Printf("临时短链（%d 条）：\n", len(temporary))
-	if len(temporary) == 0 {
-		fmt.Println("  （空）")
-	} else {
-		for i, item := range temporary {
-			fmt.Printf("  %d. %s  →  %s\n", i+1, str(item["id"]), str(item["url"]))
-			fmt.Printf("     %s\n", str(item["lurl"]))
-			exp := str(item["exp"])
-			if exp == "" {
-				exp = "未知"
-			}
-			fmt.Printf("     过期：%s\n", exp)
-		}
-	}
-	fmt.Println()
-	return nil
-}
-
 func doStat(domain, key string, insecure bool) error {
 	result, err := apiRequest(domain, key, http.MethodGet, "/headless/api/stat", nil, insecure)
 	if err != nil {
@@ -345,10 +313,10 @@ func doStat(domain, key string, insecure bool) error {
 	fmt.Println("────────────────────────────────────────")
 	fmt.Printf("永久短链：%v/%v\n", result["perm_count"], result["perm_limit"])
 	fmt.Printf("临时短链：%v/%v\n", result["temp_count"], result["temp_limit"])
-	if _, ok := result["hot_perm_count"]; ok {
+	if hotPerm, ok := result["hot_perm_count"]; ok && hotPerm != nil {
 		fmt.Println("────────────────────────────────────────")
 		fmt.Println("热存储（诊断）：")
-		fmt.Printf("  永久：%v\n", result["hot_perm_count"])
+		fmt.Printf("  永久：%v\n", hotPerm)
 		fmt.Printf("  临时：%v\n", result["hot_temp_count"])
 	}
 	return nil
@@ -461,22 +429,6 @@ func validTTL(s string) bool {
 	return true
 }
 
-func toMaps(v any) ([]map[string]any, bool) {
-	arr, ok := v.([]any)
-	if !ok {
-		return nil, false
-	}
-	out := make([]map[string]any, 0, len(arr))
-	for _, item := range arr {
-		m, ok := item.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		out = append(out, m)
-	}
-	return out, true
-}
-
 func str(v any) string {
 	if v == nil {
 		return "-"
@@ -516,7 +468,7 @@ func showHelp() {
   -allow-http              允许向非回环的明文 HTTP 目标发送密钥（默认直接拒绝）
   -len 4|5                 服务密钥生成的短码长度
   参数支持 -flag value 和 -flag:value 两种写法。
-  响应体超过 NURL_MAX_RESPONSE_BYTES（默认 8 MiB）时报错退出。
+  响应体超过 NURL_MAX_RESPONSE_BYTES 时报错退出（列表默认 320 MiB，其他操作默认 8 MiB）。
 
 所有操作通过无头 API（headless）远程执行，需要网络连接。
 本地管理请使用：nurl`)

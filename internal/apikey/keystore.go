@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/UeCook/Short_NURL/internal/fslock"
@@ -54,21 +55,23 @@ type File struct {
 
 // KeyStore 密钥存储。
 type KeyStore struct {
-	path     string
-	tz       string
-	ttlDays  int
-	poolSize int
-	now      func() int64
+	operation chan struct{} // 同进程操作串行化，等待仍可通过 context 取消。
+	path      string
+	tz        string
+	ttlDays   int
+	poolSize  int
+	now       func() int64
 }
 
 // New 构造 KeyStore。
 func New(path, tz string, ttlDays, poolSize int) *KeyStore {
 	return &KeyStore{
-		path:     path,
-		tz:       tz,
-		ttlDays:  ttlDays,
-		poolSize: poolSize,
-		now:      func() int64 { return time.Now().Unix() },
+		operation: make(chan struct{}, 1),
+		path:      path,
+		tz:        tz,
+		ttlDays:   ttlDays,
+		poolSize:  poolSize,
+		now:       func() int64 { return time.Now().Unix() },
 	}
 }
 
@@ -126,7 +129,10 @@ func (k *KeyStore) VerifyContext(ctx context.Context, rawKey string, allowedType
 		return invalidResult()
 	}
 	if _, err := os.Stat(k.path); err != nil {
-		return invalidResult()
+		if os.IsNotExist(err) {
+			return invalidResult()
+		}
+		return backendErrorResult()
 	}
 
 	hash := hashHex(rawKey)
@@ -448,10 +454,33 @@ func (k *KeyStore) Status() (*Status, error) {
 // ── 内部 ────────────────────────────────────────────────────────
 
 func (k *KeyStore) lock(ctx context.Context) (fslock.Unlock, error) {
-	if err := os.MkdirAll(filepath.Dir(k.path), 0o755); err != nil {
+	select {
+	case k.operation <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		<-k.operation
 		return nil, err
 	}
-	return fslock.AcquireContext(ctx, k.path+".lock")
+	if err := os.MkdirAll(filepath.Dir(k.path), 0o755); err != nil {
+		<-k.operation
+		return nil, err
+	}
+	unlock, err := fslock.AcquireContext(ctx, k.path+".lock")
+	if err != nil {
+		<-k.operation
+		return nil, err
+	}
+	var once sync.Once
+	var unlockErr error
+	return func() error {
+		once.Do(func() {
+			defer func() { <-k.operation }()
+			unlockErr = unlock()
+		})
+		return unlockErr
+	}, nil
 }
 
 func (k *KeyStore) withLock(fn func(*File) error) error {

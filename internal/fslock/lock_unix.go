@@ -4,6 +4,7 @@ package fslock
 
 import (
 	"os"
+	"sync"
 	"syscall"
 )
 
@@ -17,18 +18,34 @@ func acquire(path string, blocking bool) (Unlock, error) {
 	if !blocking {
 		how |= syscall.LOCK_NB
 	}
-	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+	for {
+		err = syscall.Flock(int(f.Fd()), how)
+		if err == syscall.EINTR {
+			continue
+		}
+		break
+	}
+	if err != nil {
 		f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
 			return nil, ErrNotAcquired
 		}
 		return nil, err
 	}
+	var once sync.Once
+	var unlockErr error
 	return func() error {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		return err
+		once.Do(func() {
+			for {
+				unlockErr = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				if unlockErr != syscall.EINTR {
+					break
+				}
+			}
+			if cerr := f.Close(); unlockErr == nil {
+				unlockErr = cerr
+			}
+		})
+		return unlockErr
 	}, nil
 }

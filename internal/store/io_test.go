@@ -171,6 +171,58 @@ func TestAtomicWritesValidateJSONAndPermissions(t *testing.T) {
 	}
 }
 
+func TestSnapshotRefreshesAfterAtomicReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "perm.json")
+	st := New(path, "+00:00")
+	write := func(code string) {
+		t.Helper()
+		if err := WriteFileAtomic(path, []byte(`{"d":{"`+code+`":{"url":"https://example.com"}}}`), 0o600, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a")
+	old, err := st.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := st.Snapshot()
+	if err != nil || again != old {
+		t.Fatalf("unchanged file was parsed again: %v", err)
+	}
+	write("b")
+	current, err := st.Snapshot()
+	if err != nil || !current.Data.Has("b") || current.Data.Has("a") || !old.Data.Has("a") {
+		t.Fatalf("snapshot refresh failed: %v", err)
+	}
+}
+
+func TestWriteTransactionDoesNotMutatePublishedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	perm := New(filepath.Join(dir, "perm.json"), "+00:00")
+	temp := New(filepath.Join(dir, "temp.json"), "+00:00")
+	if err := WriteFileAtomic(perm.Path(), []byte(`{"d":{"a":{"labels":[{"name":"old"}]}}}`), 0o600, true); err != nil {
+		t.Fatal(err)
+	}
+	old, err := perm.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	label := func(data Data) map[string]any {
+		return data["a"].(map[string]any)["labels"].([]any)[0].(map[string]any)
+	}
+	_, err = WithBothLocks(perm, temp, func(data map[string]Data) (*TxResult, error) {
+		label(data[perm.Path()])["name"] = "new"
+		return &TxResult{Write: []string{perm.Path()}}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := perm.Snapshot()
+	if err != nil || label(old.Data)["name"] != "old" || label(current.Data)["name"] != "new" {
+		t.Fatalf("transaction changed a published snapshot: %v", err)
+	}
+}
+
 func assertFileBytes(t *testing.T, path string, want []byte) {
 	t.Helper()
 	got, err := os.ReadFile(path)

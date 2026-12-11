@@ -7,10 +7,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"os"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -102,14 +104,16 @@ func setSecurityHeaders(h http.Header) {
 
 // requestState 单次请求的可变状态（认证上下文、原始 body）。
 type requestState struct {
-	server   *Server
-	channel  channel
-	path     string
-	r        *http.Request
-	rawBody  []byte
-	bodyOK   bool
-	authCtx  *auth.Context
-	clientIP netip.Addr
+	server       *Server
+	channel      channel
+	path         string
+	r            *http.Request
+	rawBody      []byte
+	bodyRead     bool
+	bodyTooLarge bool
+	bodyErr      error
+	authCtx      *auth.Context
+	clientIP     netip.Addr
 }
 
 const keyLockWait = 2 * time.Second
@@ -191,30 +195,38 @@ func writeEmpty(w http.ResponseWriter, status int) {
 
 // ── 请求体 ──────────────────────────────────────────────────────
 
-func (st *requestState) readBody() ([]byte, bool) {
-	if st.bodyOK {
-		return st.rawBody, false
+func (st *requestState) readBody() ([]byte, bool, error) {
+	if st.bodyRead {
+		return st.rawBody, st.bodyTooLarge, st.bodyErr
 	}
-	st.bodyOK = true
+	st.bodyRead = true
 	limit := st.server.Cfg.Server.MaxBodyBytes
 	if limit <= 0 {
 		limit = 1048576
 	}
 	if st.r.ContentLength > limit {
-		st.rawBody = nil
-		return nil, true
+		st.bodyTooLarge = true
+		return nil, true, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(st.r.Body, limit+1))
 	if err != nil {
-		st.rawBody = []byte{}
-		return st.rawBody, false
+		st.bodyErr = err
+		return nil, false, err
 	}
 	if int64(len(data)) > limit {
-		st.rawBody = nil
-		return nil, true
+		st.bodyTooLarge = true
+		return nil, true, nil
 	}
 	st.rawBody = data
-	return st.rawBody, false
+	return st.rawBody, false, nil
+}
+
+func (st *requestState) writeBodyReadError(w http.ResponseWriter, ch channel, err error) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		writeError(w, ch, http.StatusRequestTimeout, "request_timeout", "读取请求体超时")
+		return
+	}
+	writeError(w, ch, http.StatusBadRequest, "bad_request", "读取请求体失败")
 }
 
 // decodeParams 解析请求体为参数表（对齐 PHP json_decode($raw, true) 的弱类型语义）。

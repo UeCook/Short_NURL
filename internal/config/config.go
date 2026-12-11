@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,8 +17,11 @@ import (
 	"github.com/UeCook/Short_NURL/internal/urlguard"
 )
 
-// MaxQuotaTotal 是四项短链配额的合计上限。
+// MaxQuotaTotal 是生产配置中两库可分配配额的合计上限。
 const MaxQuotaTotal = 30000
+
+// MaxTTLSeconds 是临时短链 TTL 上限（365 天，与 Lua internal_set.lua 对齐）。
+const MaxTTLSeconds = 365 * 24 * 3600
 
 // Server 服务端配置。
 type Server struct {
@@ -201,9 +205,14 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("配置文件解析失败: %w", err)
 	}
 
-	applyEnv(cfg)
+	if err := applyEnv(cfg); err != nil {
+		return nil, err
+	}
 
 	cfg.resolvePaths()
+	if err := cfg.validateStoragePaths(); err != nil {
+		return nil, err
+	}
 	if err := ValidateListen(cfg.Server.Listen); err != nil {
 		return nil, err
 	}
@@ -211,7 +220,17 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("site.domain 无效: %w", err)
 	}
+	cfg.Site.PanelOrigin = strings.TrimSpace(cfg.Site.PanelOrigin)
+	if cfg.Site.PanelOrigin != "" {
+		cfg.Site.PanelOrigin, err = NormalizeOrigin(cfg.Site.PanelOrigin)
+		if err != nil {
+			return nil, fmt.Errorf("site.panel_origin 无效: %w", err)
+		}
+	}
 	if err := cfg.ValidateLinkSettings(); err != nil {
+		return nil, err
+	}
+	if err := cfg.validateRuntimeSettings(); err != nil {
 		return nil, err
 	}
 	if err := cfg.Abuse.Validate(); err != nil {
@@ -256,7 +275,7 @@ func (c *Config) Warnings() []string {
 		out = append(out, "时区配置无效: "+err.Error())
 	}
 	if c.QuotaTotal() > MaxQuotaTotal {
-		out = append(out, "配置的总容量超过 30000")
+		out = append(out, fmt.Sprintf("配置的总容量超过 %d", MaxQuotaTotal))
 	}
 	if !isLoopbackListen(c.Server.Listen) {
 		out = append(out, "server.listen 未绑定回环地址；请确认只有受信任的反向代理可访问，"+
@@ -278,18 +297,77 @@ func isLoopbackListen(listen string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// QuotaTotal 四项配额之和。
+// QuotaTotal 各 Key 类型共享永久库和临时库，分别取两类阈值的较大值。
 func (c *Config) QuotaTotal() int {
-	return c.Quota.PermLimit + c.Quota.TempLimit + c.Quota.SvcPermLimit + c.Quota.SvcTempLimit
+	return max(c.Quota.PermLimit, c.Quota.SvcPermLimit) + max(c.Quota.TempLimit, c.Quota.SvcTempLimit)
 }
 
 // ValidateLinkSettings 在启动和创建请求中使用相同的配额与短码规则。
 func (c *Config) ValidateLinkSettings() error {
+	for _, item := range []struct {
+		name  string
+		value int
+	}{
+		{"quota.perm_limit", c.Quota.PermLimit},
+		{"quota.temp_limit", c.Quota.TempLimit},
+		{"quota.svc_perm_limit", c.Quota.SvcPermLimit},
+		{"quota.svc_temp_limit", c.Quota.SvcTempLimit},
+	} {
+		if item.value < 0 {
+			return fmt.Errorf("%s 不能为负数", item.name)
+		}
+		if item.value > MaxQuotaTotal {
+			return fmt.Errorf("配置的总容量超过 %d", MaxQuotaTotal)
+		}
+	}
 	if c.QuotaTotal() > MaxQuotaTotal {
 		return fmt.Errorf("配置的总容量超过 %d", MaxQuotaTotal)
 	}
 	if c.Codes.SvcCodeLength != 4 && c.Codes.SvcCodeLength != 5 {
 		return errors.New("codes.svc_code_length 必须为 4 或 5")
+	}
+	if c.Codes.TTLMax < 0 || c.Codes.TTLMax > MaxTTLSeconds {
+		return fmt.Errorf("codes.ttl_max 必须介于 0 和 %d 之间", MaxTTLSeconds)
+	}
+	return nil
+}
+
+func (c *Config) validateRuntimeSettings() error {
+	if err := isoutil.NormalizeOffset(c.Site.TzOffset); err != nil {
+		return fmt.Errorf("site.tz_offset 无效: %w", err)
+	}
+	if c.Server.MaxBodyBytes < 1 || c.Server.MaxBodyBytes > 64<<20 {
+		return errors.New("server.max_body_bytes 必须介于 1 和 67108864 之间")
+	}
+	for _, item := range []struct {
+		name       string
+		value, max int
+	}{
+		{"server.read_header_timeout_seconds", c.Server.ReadHeaderTimeoutSec, 3600},
+		{"server.read_timeout_seconds", c.Server.ReadTimeoutSec, 3600},
+		{"server.write_timeout_seconds", c.Server.WriteTimeoutSec, 3600},
+		{"server.idle_timeout_seconds", c.Server.IdleTimeoutSec, 86400},
+		{"server.shutdown_timeout_seconds", c.Server.ShutdownTimeoutSec, 3600},
+		{"keys.ttl_days", c.Keys.TTLDays, 36500},
+		{"internal.max_retries", c.Internal.MaxRetries, 10},
+		{"internal.backoff_ms", c.Internal.BackoffMS, 10000},
+	} {
+		if item.value < 1 || item.value > item.max {
+			return fmt.Errorf("%s 必须介于 1 和 %d 之间", item.name, item.max)
+		}
+	}
+	if c.Keys.OnetimePoolSize < 0 || c.Keys.OnetimePoolSize > 1000 {
+		return errors.New("keys.onetime_pool_size 必须介于 0 和 1000 之间")
+	}
+	host := strings.TrimSpace(c.Internal.Host)
+	u, ok := urlguard.ParseHTTPURL(host)
+	if !ok || u.User != nil || strings.ContainsAny(host, "?#") {
+		return errors.New("internal.host 必须为不含用户信息、查询或片段的合法 HTTP(S) 地址")
+	}
+	c.Internal.Host = strings.TrimRight(host, "/")
+	if math.IsNaN(c.Internal.TimeoutSec) || math.IsInf(c.Internal.TimeoutSec, 0) ||
+		c.Internal.TimeoutSec <= 0 || c.Internal.TimeoutSec > 60 {
+		return errors.New("internal.timeout_seconds 必须为 (0, 60] 内的有限数值")
 	}
 	return nil
 }
@@ -319,7 +397,7 @@ func (c *Config) resolvePaths() {
 	c.InternalTokenPath = resolve(c.Storage.InternalTokenPath)
 }
 
-func applyEnv(c *Config) {
+func applyEnv(c *Config) error {
 	setStr := func(dst *string, key string) {
 		if v, ok := os.LookupEnv(key); ok && v != "" {
 			*dst = v
@@ -338,25 +416,34 @@ func applyEnv(c *Config) {
 	setStr(&c.Log.Format, "NURL_LOG_FORMAT")
 
 	if v, ok := os.LookupEnv("NURL_PANEL_ENABLED"); ok && v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			c.Site.PanelEnabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("环境变量 NURL_PANEL_ENABLED 无效: %q", v)
 		}
+		c.Site.PanelEnabled = b
 	}
 	if v, ok := os.LookupEnv("NURL_COLD_FALLBACK"); ok && v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			c.Policy.ColdFallback = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("环境变量 NURL_COLD_FALLBACK 无效: %q", v)
 		}
+		c.Policy.ColdFallback = b
 	}
 	if v, ok := os.LookupEnv("NURL_ABUSE_ENABLED"); ok && v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			c.Abuse.Enabled = b
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("环境变量 NURL_ABUSE_ENABLED 无效: %q", v)
 		}
+		c.Abuse.Enabled = b
 	}
 	if v, ok := os.LookupEnv("NURL_INTERNAL_TIMEOUT"); ok && v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil {
-			c.Internal.TimeoutSec = f
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return fmt.Errorf("环境变量 NURL_INTERNAL_TIMEOUT 无效: %q", v)
 		}
+		c.Internal.TimeoutSec = f
 	}
+	return nil
 }
 
 // CheckFileAccess 对齐 PHP 的 checkFileAccess()。

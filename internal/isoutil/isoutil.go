@@ -38,7 +38,7 @@ func Format(ts int64, tz string) (string, error) {
 	}
 	hh, _ := strconv.Atoi(m[2])
 	mm, _ := strconv.Atoi(m[3])
-	if hh > 23 || mm > 59 {
+	if hh > 14 || mm > 59 || (hh == 14 && mm != 0) {
 		return "", fmt.Errorf("无效时区偏移: %s", tz)
 	}
 	offset := hh*3600 + mm*60
@@ -162,7 +162,7 @@ func NormalizeOffset(tz string) error {
 	}
 	hh, _ := strconv.Atoi(m[2])
 	mm, _ := strconv.Atoi(m[3])
-	if hh > 23 || mm > 59 {
+	if hh > 14 || mm > 59 || (hh == 14 && mm != 0) {
 		return fmt.Errorf("无效时区偏移: %s", tz)
 	}
 	return nil

@@ -2,7 +2,9 @@ package link
 
 import (
 	"encoding/json"
+	"iter"
 	"log/slog"
+	"slices"
 	"strconv"
 
 	"github.com/UeCook/Short_NURL/internal/auth"
@@ -10,71 +12,76 @@ import (
 	"github.com/UeCook/Short_NURL/internal/store"
 )
 
-// List 列出所有短链（扁平列表，插入序 → 短码升序，偏差 P1）。
-func (s *Services) List(authCtx *auth.Context) BizResponse {
+// ListRows 按种类和短码顺序访问同一次查询取得的只读快照。
+type ListRows struct {
+	Permanent iter.Seq[ListItem]
+	Temporary iter.Seq[ListItem]
+}
+
+func (s *Services) ListRows(authCtx *auth.Context) BizResponse {
 	if authCtx.KeyType == "onetime" {
 		return Error("onetime_forbidden", "一次性密钥无权进行短链管理", 403)
 	}
 
-	permData, err := s.Perm.Read()
+	perm, err := s.Perm.Snapshot()
 	if err != nil {
 		slog.Error("[list] 冷存储读取失败", "err", err)
 		return Error("data_corrupted", "数据文件损坏", 500)
 	}
-	tempData, err := s.Temp.Read()
+	temp, err := s.Temp.Snapshot()
 	if err != nil {
 		slog.Error("[list] 冷存储读取失败", "err", err)
 		return Error("data_corrupted", "数据文件损坏", 500)
 	}
 
-	list := []ListItem{}
+	return Success(ListRows{Permanent: listRows(perm, false), Temporary: listRows(temp, true)})
+}
 
-	for _, code := range store.SortedCodes(permData) {
-		item, _ := permData.Entry(code)
-		list = append(list, ListItem{
-			ID:   fieldOr(item, "id", code),
-			URL:  fieldOr(item, "url", ""),
-			LURL: fieldOr(item, "lurl", ""),
-			Exp:  "permanent",
-		})
-	}
-
-	for _, code := range store.SortedCodes(tempData) {
-		item, _ := tempData.Entry(code)
-		var t any
-		if item != nil {
-			t = item["t"]
+func listRows(snapshot *store.Snapshot, temporary bool) iter.Seq[ListItem] {
+	return func(yield func(ListItem) bool) {
+		for _, code := range snapshot.Codes {
+			item, _ := snapshot.Data.Entry(code)
+			var expiration any = "permanent"
+			if temporary {
+				expiration = item["t"]
+				if isoutil.IsExpired(expiration) {
+					continue
+				}
+			}
+			if !yield(ListItem{
+				ID:   fieldOr(item, "id", code),
+				URL:  fieldOr(item, "url", ""),
+				LURL: fieldOr(item, "lurl", ""),
+				Exp:  expiration,
+			}) {
+				return
+			}
 		}
-		if isoutil.IsExpired(t) {
-			continue
-		}
-		list = append(list, ListItem{
-			ID:   fieldOr(item, "id", code),
-			URL:  fieldOr(item, "url", ""),
-			LURL: fieldOr(item, "lurl", ""),
-			Exp:  t,
-		})
 	}
+}
 
-	return Success(list)
+// List 返回升序短码的扁平列表。
+func (s *Services) List(authCtx *auth.Context) BizResponse {
+	result := s.ListRows(authCtx)
+	if !result.OK {
+		return result
+	}
+	rows := result.Data.(ListRows)
+	items := slices.AppendSeq([]ListItem{}, rows.Permanent)
+	return Success(slices.AppendSeq(items, rows.Temporary))
 }
 
 // ListGrouped 转换为 v1.11.0 的分组结构。
 func (s *Services) ListGrouped(authCtx *auth.Context) BizResponse {
-	result := s.List(authCtx)
+	result := s.ListRows(authCtx)
 	if !result.OK {
 		return result
 	}
-	items, _ := result.Data.([]ListItem)
-	grouped := GroupedList{Permanent: []ListItem{}, Temporary: []ListItem{}}
-	for _, item := range items {
-		if s, ok := item.Exp.(string); ok && s == "permanent" {
-			grouped.Permanent = append(grouped.Permanent, item)
-		} else {
-			grouped.Temporary = append(grouped.Temporary, item)
-		}
-	}
-	return Success(grouped)
+	rows := result.Data.(ListRows)
+	return Success(GroupedList{
+		Permanent: slices.AppendSeq([]ListItem{}, rows.Permanent),
+		Temporary: slices.AppendSeq([]ListItem{}, rows.Temporary),
+	})
 }
 
 // Stat 配额与热存储计数。
@@ -84,18 +91,18 @@ func (s *Services) Stat(authCtx *auth.Context) BizResponse {
 		return Error("onetime_forbidden", "一次性密钥无权进行短链管理", 403)
 	}
 
-	permData, err := s.Perm.Read()
+	perm, err := s.Perm.Snapshot()
 	if err != nil {
 		slog.Error("[stat] 冷存储读取失败", "err", err)
 		return Error("data_corrupted", "数据文件损坏", 500)
 	}
-	tempData, err := s.Temp.Read()
+	temp, err := s.Temp.Snapshot()
 	if err != nil {
 		slog.Error("[stat] 冷存储读取失败", "err", err)
 		return Error("data_corrupted", "数据文件损坏", 500)
 	}
-	permActive := store.CountActive(permData)
-	tempActive := store.CountActive(tempData)
+	permActive := store.CountActive(perm.Data)
+	tempActive := store.CountActive(temp.Data)
 
 	isServiceKey := authCtx.KeyType == "service"
 	permLimit := cfg.Quota.PermLimit
@@ -107,9 +114,11 @@ func (s *Services) Stat(authCtx *auth.Context) BizResponse {
 
 	var hotPermCount, hotTempCount any
 	hotAvailable := false
-	if p, t, ok := s.Hot.Stat(); ok {
+	hotCapacityDegraded := false
+	if p, t, degraded, ok := s.Hot.StatWithCapacity(); ok {
 		hotPermCount, hotTempCount = p, t
 		hotAvailable = true
+		hotCapacityDegraded = degraded
 		if toInt(p) != permActive || toInt(t) != tempActive {
 			slog.Warn("[stat] 热冷计数漂移",
 				"hot_perm", p, "cold_perm", permActive,
@@ -121,13 +130,14 @@ func (s *Services) Stat(authCtx *auth.Context) BizResponse {
 	}
 
 	return Success(StatOK{
-		PermCount:    permActive,
-		PermLimit:    permLimit,
-		TempCount:    tempActive,
-		TempLimit:    tempLimit,
-		HotPermCount: hotPermCount,
-		HotTempCount: hotTempCount,
-		HotAvailable: hotAvailable,
+		PermCount:           permActive,
+		PermLimit:           permLimit,
+		TempCount:           tempActive,
+		TempLimit:           tempLimit,
+		HotPermCount:        hotPermCount,
+		HotTempCount:        hotTempCount,
+		HotAvailable:        hotAvailable,
+		HotCapacityDegraded: hotCapacityDegraded,
 	})
 }
 
@@ -136,18 +146,19 @@ func (s *Services) Get(authCtx *auth.Context, code string) BizResponse {
 	if authCtx.KeyType == "onetime" {
 		return Error("onetime_forbidden", "一次性密钥无权进行短链管理", 403)
 	}
-	if isEmptyPHP(trimSpace(code)) {
+	code = trimSpace(code)
+	if isEmptyPHP(code) {
 		return Error("missing_code", "缺少短链后缀", 400)
 	}
 	code = lower(code)
 
-	permData, err := s.Perm.Read()
+	perm, err := s.Perm.Snapshot()
 	if err != nil {
 		slog.Error("[get] 冷存储读取失败", "err", err)
 		return Error("data_corrupted", "数据文件损坏", 500)
 	}
-	if permData.Has(code) {
-		item, ok := permData.Entry(code)
+	if perm.Data.Has(code) {
+		item, ok := perm.Data.Entry(code)
 		id, hasID := store.FieldString(item, "id")
 		u, hasURL := store.FieldString(item, "url")
 		l, hasLURL := store.FieldString(item, "lurl")
@@ -157,13 +168,13 @@ func (s *Services) Get(authCtx *auth.Context, code string) BizResponse {
 		return Success(GetOK{ID: id, URL: u, LURL: l, Exp: "permanent"})
 	}
 
-	tempData, err := s.Temp.Read()
+	temp, err := s.Temp.Snapshot()
 	if err != nil {
 		slog.Error("[get] 冷存储读取失败", "err", err)
 		return Error("data_corrupted", "数据文件损坏", 500)
 	}
-	if tempData.Has(code) {
-		item, ok := tempData.Entry(code)
+	if temp.Data.Has(code) {
+		item, ok := temp.Data.Entry(code)
 		id, hasID := store.FieldString(item, "id")
 		u, hasURL := store.FieldString(item, "url")
 		l, hasLURL := store.FieldString(item, "lurl")

@@ -94,9 +94,13 @@ func (st *requestState) serveWebUI(w http.ResponseWriter) {
 		writeError(w, channelWebUI, 430, "data_inaccessible", "数据文件不可访问，请检查文件权限")
 		return
 	}
-	body, tooLarge := st.readBody()
+	body, tooLarge, readErr := st.readBody()
 	if tooLarge {
 		writeError(w, channelWebUI, http.StatusRequestEntityTooLarge, "payload_too_large", "请求体过大")
+		return
+	}
+	if readErr != nil {
+		st.writeBodyReadError(w, channelWebUI, readErr)
 		return
 	}
 
@@ -118,7 +122,7 @@ func (st *requestState) serveWebUI(w http.ResponseWriter) {
 	case "delete":
 		st.handleWebUIDelete(w, body)
 	case "list":
-		st.handleWebUIList(w)
+		st.handleList(w)
 	case "stat":
 		st.handleWebUIStat(w)
 	}
@@ -173,11 +177,6 @@ func (st *requestState) handleWebUIDelete(w http.ResponseWriter, body []byte) {
 		return
 	}
 	result := st.server.Links.DeleteContext(st.r.Context(), st.authCtx, code)
-	st.respondBiz(w, channelWebUI, result)
-}
-
-func (st *requestState) handleWebUIList(w http.ResponseWriter) {
-	result := st.server.Links.ListGrouped(st.authCtx)
 	st.respondBiz(w, channelWebUI, result)
 }
 

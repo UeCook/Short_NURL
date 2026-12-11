@@ -5,10 +5,11 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,11 +30,20 @@ type envelope struct {
 
 // Store 单个 JSON 数据文件。
 type Store struct {
-	path      string
-	tz        string
-	operation chan struct{} // 串行化同一 Store 的完整持锁操作
-	stateMu   sync.Mutex    // 保护 lock，包含未持锁时的状态检查
-	lock      *locked
+	path         string
+	tz           string
+	operation    chan struct{} // 串行化同一 Store 的完整持锁操作
+	stateMu      sync.Mutex    // 保护 lock，包含未持锁时的状态检查
+	lock         *locked
+	snapshotMu   sync.Mutex
+	snapshot     *Snapshot
+	snapshotInfo os.FileInfo
+}
+
+// Snapshot 中的数据与短码顺序仅供查询，写事务始终独立解析可修改的数据。
+type Snapshot struct {
+	Data  Data
+	Codes []string
 }
 
 type locked struct {
@@ -42,6 +52,9 @@ type locked struct {
 
 // New 构造 Store；目录在获取写锁时创建。
 func New(path, tz string) *Store {
+	if path != "" {
+		path = filepath.Clean(path)
+	}
 	return &Store{path: path, tz: tz, operation: make(chan struct{}, 1)}
 }
 
@@ -50,14 +63,52 @@ func (s *Store) Path() string { return s.path }
 
 // Read 读取 `d`（不加锁）。
 func (s *Store) Read() (Data, error) {
-	raw, err := os.ReadFile(s.path)
+	data, _, err := s.read()
+	return data, err
+}
+
+func (s *Store) read() (Data, os.FileInfo, error) {
+	file, err := openFileWithRetry(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return Data{}, nil
+			return Data{}, nil, nil
 		}
-		return nil, fmt.Errorf("数据文件读取失败: %s", s.path)
+		return nil, nil, fmt.Errorf("数据文件读取失败: %s: %w", s.path, err)
 	}
-	return decodeData(raw, s.path)
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > MaxDataBytes {
+		return nil, nil, fmt.Errorf("数据文件必须为不超过 %d 字节的普通文件: %s", MaxDataBytes, s.path)
+	}
+	data, err := decodeData(file, s.path)
+	return data, info, err
+}
+
+// Snapshot 在文件替换或修改后刷新，同一版本只解析一次。
+func (s *Store) Snapshot() (*Snapshot, error) {
+	s.snapshotMu.Lock()
+	defer s.snapshotMu.Unlock()
+	info, err := os.Stat(s.path)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	previous := s.snapshotInfo
+	if s.snapshot != nil && ((info == nil && previous == nil) ||
+		(info != nil && previous != nil && os.SameFile(info, previous) &&
+			info.Size() == previous.Size() && info.ModTime().Equal(previous.ModTime()))) {
+		return s.snapshot, nil
+	}
+	data, loadedInfo, err := s.read()
+	if err != nil {
+		s.snapshot, s.snapshotInfo = nil, nil
+		return nil, err
+	}
+	s.snapshot = &Snapshot{Data: data, Codes: SortedCodes(data)}
+	s.snapshotInfo = loadedInfo
+	return s.snapshot, nil
 }
 
 // LockBegin 获取存储排他锁（阻塞）。
@@ -115,17 +166,7 @@ func (s *Store) ReadLocked() (Data, error) {
 	if !held {
 		return nil, errors.New("未持有锁，请先调用 LockBegin()")
 	}
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return Data{}, nil
-		}
-		return nil, fmt.Errorf("数据文件读取失败: %s", s.path)
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, fmt.Errorf("数据文件为空: %s", s.path)
-	}
-	return decodeData(raw, s.path)
+	return s.Read()
 }
 
 // WriteLocked 在持锁状态下安全写入 `d`。
@@ -136,22 +177,21 @@ func (s *Store) WriteLocked(data Data) error {
 	if !held {
 		return errors.New("未持有锁，请先调用 LockBegin()")
 	}
-	payload, err := s.encodeData(data)
+	write, err := s.dataWrite(data)
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(s.path, payload, 0, true)
+	return writeFilesAtomic(context.Background(), []fileWrite{write})
 }
 
-func (s *Store) encodeData(data Data) ([]byte, error) {
-	if data == nil {
-		data = Data{}
-	}
+func (s *Store) dataWrite(data Data) (fileWrite, error) {
 	at, err := isoutil.Format(nowUnix(), s.tz)
 	if err != nil {
-		return nil, err
+		return fileWrite{}, err
 	}
-	return EncodePretty(envelope{V: 1, At: at, D: data})
+	return fileWrite{path: s.path, encode: func(w io.Writer) error {
+		return encodeEnvelope(w, envelope{V: 1, At: at, D: data})
+	}}, nil
 }
 
 // ReadWrite 读-改-写的便捷封装（自带存储锁）。
@@ -201,15 +241,17 @@ func WithBothLocksContext(ctx, waitCtx context.Context, first, second *Store, fn
 	defer stores[1].LockEnd()
 
 	data := make(map[string]Data, 2)
+	entryCount := 0
 	for _, st := range stores {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		d, err := st.ReadLocked()
+		snapshot, err := st.Snapshot()
 		if err != nil {
 			return nil, err
 		}
-		data[st.path] = d
+		data[st.path] = cloneData(snapshot.Data)
+		entryCount += len(snapshot.Data)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -221,6 +263,10 @@ func WithBothLocksContext(ctx, waitCtx context.Context, first, second *Store, fn
 	}
 	if res == nil {
 		return nil, errors.New("双 Store 事务回调必须返回写入路径")
+	}
+	updatedCount := len(data[first.path]) + len(data[second.path])
+	if len(res.Write) > 0 && updatedCount > maxDataEntries && updatedCount > entryCount {
+		return nil, fmt.Errorf("两库记录合计超过 %d 条", maxDataEntries)
 	}
 
 	writes := make([]fileWrite, 0, len(res.Write))
@@ -237,16 +283,44 @@ func WithBothLocksContext(ctx, waitCtx context.Context, first, second *Store, fn
 		default:
 			return nil, errors.New("双 Store 事务返回了未知路径")
 		}
-		payload, ferr := st.encodeData(data[path])
+		write, ferr := st.dataWrite(data[path])
 		if ferr != nil {
 			return nil, ferr
 		}
-		writes = append(writes, fileWrite{path: path, payload: payload})
+		writes = append(writes, write)
 	}
 	if err := writeFilesAtomic(ctx, writes); err != nil {
 		return nil, err
 	}
 	return res.Result, nil
+}
+
+// 写事务复用不可变的字符串，只复制回调可能修改的 JSON 对象和数组。
+func cloneData(data Data) Data {
+	result := maps.Clone(data)
+	for code, item := range result {
+		result[code] = cloneJSON(item)
+	}
+	return result
+}
+
+func cloneJSON(item any) any {
+	switch value := item.(type) {
+	case map[string]any:
+		object := maps.Clone(value)
+		for key, child := range object {
+			object[key] = cloneJSON(child)
+		}
+		return object
+	case []any:
+		array := make([]any, len(value))
+		for i, child := range value {
+			array[i] = cloneJSON(child)
+		}
+		return array
+	default:
+		return value
+	}
 }
 
 // Entry 取出 code 对应的条目对象（PHP 的 is_array 判定）。

@@ -3,9 +3,11 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -16,15 +18,17 @@ type fileWrite struct {
 	payload    []byte
 	mode       os.FileMode // 0 表示保留原文件权限，新文件使用 0644。
 	verifyJSON bool
+	encode     func(io.Writer) error
 }
 
 // pending 保留本次写入前的快照，回滚不依赖可能来自历史操作的 .bak。
 type pending struct {
 	fileWrite
-	tmp          string
-	before       []byte
-	existed      bool
-	originalMode os.FileMode
+	tmp     string
+	before  string
+	existed bool
+	size    int64
+	digest  []byte
 }
 
 func nowUnix() int64 { return time.Now().Unix() }
@@ -51,49 +55,6 @@ func EncodeCompact(v any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
-}
-
-func decodeData(raw []byte, path string) (Data, error) {
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, fmt.Errorf("数据文件 JSON 损坏: %s", path)
-	}
-	rawD, ok := root["d"]
-	if !ok {
-		return nil, fmt.Errorf("数据文件 JSON 损坏: %s", path)
-	}
-	d, err := decodeDataField(rawD)
-	if err != nil {
-		return nil, fmt.Errorf("数据文件 JSON 损坏: %s", path)
-	}
-	return d, nil
-}
-
-// decodeDataField 兼容 PHP 的 `d` 形态：对象或数组（PHP 的 [] 与 {} 都解为数组）。
-func decodeDataField(raw json.RawMessage) (Data, error) {
-	trim := bytes.TrimSpace(raw)
-	if bytes.Equal(trim, []byte("null")) {
-		return nil, errors.New("invalid d")
-	}
-	if bytes.Equal(trim, []byte("[]")) || bytes.Equal(trim, []byte("{}")) {
-		return Data{}, nil
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(trim, &obj); err == nil {
-		if obj == nil {
-			obj = map[string]any{}
-		}
-		return Data(obj), nil
-	}
-	var arr []any
-	if err := json.Unmarshal(trim, &arr); err == nil {
-		d := Data{}
-		for i, v := range arr {
-			d[fmt.Sprintf("%d", i)] = v
-		}
-		return d, nil
-	}
-	return nil, errors.New("invalid d")
 }
 
 // WriteFileAtomic 是单文件安全写入入口；调用方负责持有该文件的操作锁。
@@ -132,23 +93,40 @@ func prepareWrites(ctx context.Context, writes []fileWrite) (prepared []pending,
 		if err := os.MkdirAll(filepath.Dir(write.path), 0o755); err != nil {
 			return prepared, fmt.Errorf("无法创建数据目录: %w", err)
 		}
-		p := pending{fileWrite: write, originalMode: 0o644}
+		p := pending{fileWrite: write}
+		originalMode := os.FileMode(0o644)
 		info, statErr := os.Stat(write.path)
 		if statErr == nil {
 			p.existed = true
-			p.originalMode = info.Mode().Perm()
-			p.before, err = os.ReadFile(write.path)
-			if err != nil {
-				return prepared, fmt.Errorf("读取写入前快照失败: %w", err)
-			}
+			originalMode = info.Mode().Perm()
 		} else if !os.IsNotExist(statErr) {
 			return prepared, statErr
 		}
 		if p.mode == 0 {
-			p.mode = p.originalMode
+			p.mode = originalMode
 		}
+		hash := sha256.New()
+		staged := &stageWriter{ctx: ctx}
+		if err := writeTempFile(p.path+".go.tmp-pending", p.mode, func(file io.Writer) error {
+			staged.dst = io.MultiWriter(file, hash)
+			if write.encode != nil {
+				return write.encode(staged)
+			}
+			_, err := staged.Write(write.payload)
+			return err
+		}); err != nil {
+			return prepared, err
+		}
+		p.tmp, p.size, p.digest = p.path+".go.tmp-pending", staged.size, hash.Sum(nil)
+		prepared = append(prepared, p)
 		if p.existed {
-			backupTmp, err := writeTempFile(p.path+".bak", p.before, 0o600)
+			before := p.path + ".go.tmp-before"
+			if err := writeTempFile(before, originalMode, copyFile(ctx, p.path)); err != nil {
+				return prepared, fmt.Errorf("写入事务快照失败: %w", err)
+			}
+			prepared[len(prepared)-1].before = before
+			backupTmp := p.path + ".bak.go.tmp-pending"
+			err := writeTempFile(backupTmp, 0o600, copyFile(ctx, before))
 			if err != nil {
 				return prepared, err
 			}
@@ -160,14 +138,6 @@ func prepareWrites(ctx context.Context, writes []fileWrite) (prepared []pending,
 				return prepared, fmt.Errorf("同步备份目录失败: %w", err)
 			}
 		}
-		if err := ctx.Err(); err != nil {
-			return prepared, err
-		}
-		p.tmp, err = writeTempFile(p.path, p.payload, p.mode)
-		if err != nil {
-			return prepared, err
-		}
-		prepared = append(prepared, p)
 	}
 	return prepared, nil
 }
@@ -185,11 +155,7 @@ func commitWrites(ctx context.Context, prepared []pending) error {
 		}
 		// 首次替换之后，完成提交或回滚，避免取消留下只提交了一半的事务。
 		ctx = context.Background()
-		raw, err := os.ReadFile(p.path)
-		if err == nil && !bytes.Equal(raw, p.payload) {
-			err = errors.New("回读内容与写入内容不一致")
-		}
-		if err != nil {
+		if err := verifyFile(p); err != nil {
 			return errors.Join(fmt.Errorf("写入验证失败: %s: %w", p.path, err), rollbackWrites(prepared[:i+1]))
 		}
 		if err := syncParent(p.path); err != nil {
@@ -210,12 +176,7 @@ func rollbackWrites(committed []pending) error {
 				err = nil
 			}
 		} else {
-			var tmp string
-			tmp, err = writeTempFile(p.path, p.before, p.originalMode)
-			if err == nil {
-				err = renameTemp(context.Background(), tmp, p.path)
-				_ = os.Remove(tmp)
-			}
+			err = renameTemp(context.Background(), p.before, p.path)
 		}
 		if err == nil {
 			err = syncParent(p.path)
@@ -230,28 +191,77 @@ func rollbackWrites(committed []pending) error {
 func cleanupPrepared(prepared []pending) {
 	for _, p := range prepared {
 		_ = os.Remove(p.tmp)
+		if p.before != "" {
+			_ = os.Remove(p.before)
+		}
 	}
+}
+
+type stageWriter struct {
+	dst  io.Writer
+	ctx  context.Context
+	size int64
+}
+
+func (s *stageWriter) Write(buf []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if int64(len(buf)) > MaxDataBytes-s.size {
+		return 0, fmt.Errorf("待写入文件超过 %d 字节", MaxDataBytes)
+	}
+	n, err := s.dst.Write(buf)
+	s.size += int64(n)
+	return n, err
+}
+
+func copyFile(ctx context.Context, path string) func(io.Writer) error {
+	return func(dst io.Writer) error {
+		file, err := openFileWithRetry(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		_, err = io.Copy(&stageWriter{dst: dst, ctx: ctx}, file)
+		return err
+	}
+}
+
+func verifyFile(p pending) error {
+	file, err := openFileWithRetry(p.path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	n, err := io.Copy(hash, io.LimitReader(file, p.size+1))
+	if err != nil {
+		return err
+	}
+	if n != p.size || !bytes.Equal(hash.Sum(nil), p.digest) {
+		return errors.New("回读内容与写入内容不一致")
+	}
+	return nil
 }
 
 // writeTempFile 在调用方持有目标写锁时使用固定的同目录临时名。
 // 进程退出后，下一次写入会清理该目标遗留的临时文件。
-func writeTempFile(path string, payload []byte, mode os.FileMode) (string, error) {
-	tmp := path + ".go.tmp-pending"
+func writeTempFile(tmp string, mode os.FileMode, write func(io.Writer) error) error {
 	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
 	f, err := os.OpenFile(tmp, flags, 0o600)
 	if os.IsExist(err) {
 		info, statErr := os.Lstat(tmp)
 		if statErr == nil && info.Mode().IsRegular() {
 			if removeErr := os.Remove(tmp); removeErr != nil {
-				return "", fmt.Errorf("无法清理遗留临时文件: %w", removeErr)
+				return fmt.Errorf("无法清理遗留临时文件: %w", removeErr)
 			}
 			f, err = os.OpenFile(tmp, flags, 0o600)
 		}
 	}
 	if err != nil {
-		return "", fmt.Errorf("创建临时文件失败: %w", err)
+		return fmt.Errorf("创建临时文件失败: %w", err)
 	}
-	if _, err = f.Write(payload); err == nil {
+	if err = write(f); err == nil {
 		err = f.Chmod(mode)
 	}
 	if err == nil {
@@ -260,9 +270,9 @@ func writeTempFile(path string, payload []byte, mode os.FileMode) (string, error
 	closeErr := f.Close()
 	if err = errors.Join(err, closeErr); err != nil {
 		_ = os.Remove(tmp)
-		return "", fmt.Errorf("写入临时文件失败: %w", err)
+		return fmt.Errorf("写入临时文件失败: %w", err)
 	}
-	return tmp, nil
+	return nil
 }
 
 // renameTemp 仅重试操作系统报告的暂时性共享冲突。

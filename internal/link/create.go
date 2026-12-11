@@ -129,6 +129,7 @@ func (s *Services) CreateContext(ctx context.Context, authCtx *auth.Context, par
 	_, err := store.WithBothLocksContext(ctx, waitCtx, s.Perm, s.Temp, func(all map[string]store.Data) (*store.TxResult, error) {
 		data, otherData := all[target.Path()], all[other.Path()]
 		readOnly := &store.TxResult{}
+		tempExpiredRemoved := 0
 
 		if !isTemp && !isCustom {
 			// 同 URL 的历史记录可能有多个短码，沿用字典序最小的结果。
@@ -146,9 +147,9 @@ func (s *Services) CreateContext(ctx context.Context, authCtx *auth.Context, par
 		}
 
 		if dedupEntry == nil {
-			if isTemp {
-				store.CleanExpired(data)
-			}
+			// 无论创建永久还是临时短链，均清理临时库中的已过期条目，
+			// 避免过期临时短码阻塞永久短链或造成双库同码脏状态。
+			tempExpiredRemoved = store.CleanExpired(all[s.Temp.Path()])
 			if isCustom && (data.Has(code) || otherData.Has(code)) {
 				rejected = Error("conflict", "已占用", 409)
 				return readOnly, nil
@@ -210,7 +211,11 @@ func (s *Services) CreateContext(ctx context.Context, authCtx *auth.Context, par
 			entry["t"] = expStr
 		}
 		data[code] = entry
-		return &store.TxResult{Write: []string{target.Path()}}, nil
+		writePaths := []string{target.Path()}
+		if !isTemp && tempExpiredRemoved > 0 {
+			writePaths = append(writePaths, s.Temp.Path())
+		}
+		return &store.TxResult{Write: writePaths}, nil
 	})
 	if err != nil {
 		switch {

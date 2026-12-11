@@ -91,13 +91,14 @@ type GroupedList struct {
 
 // StatOK 配额状态响应。
 type StatOK struct {
-	PermCount    int  `json:"perm_count"`
-	PermLimit    int  `json:"perm_limit"`
-	TempCount    int  `json:"temp_count"`
-	TempLimit    int  `json:"temp_limit"`
-	HotPermCount any  `json:"hot_perm_count"`
-	HotTempCount any  `json:"hot_temp_count"`
-	HotAvailable bool `json:"hot_available"`
+	PermCount           int  `json:"perm_count"`
+	PermLimit           int  `json:"perm_limit"`
+	TempCount           int  `json:"temp_count"`
+	TempLimit           int  `json:"temp_limit"`
+	HotPermCount        any  `json:"hot_perm_count"`
+	HotTempCount        any  `json:"hot_temp_count"`
+	HotAvailable        bool `json:"hot_available"`
+	HotCapacityDegraded bool `json:"hot_capacity_degraded,omitempty"`
 }
 
 // GetOK 单条查询响应。
