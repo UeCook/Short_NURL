@@ -121,29 +121,30 @@ func (st *requestState) writeHeadlessAuthError(w http.ResponseWriter, reason str
 func (st *requestState) handleHeadlessCreate(w http.ResponseWriter, body []byte) {
 	params, ok := decodeParams(body)
 	if !ok {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelHeadless, http.StatusBadRequest, "bad_request", "无效的请求体")
 		return
 	}
-	st.respondBiz(w, channelHeadless, st.server.Links.CreateContext(st.r.Context(), st.authCtx, params))
+	result := st.server.Links.CreateContext(st.r.Context(), st.authCtx, params)
+	st.respondBiz(w, channelHeadless, result)
 }
 
 func (st *requestState) handleHeadlessDelete(w http.ResponseWriter, body []byte) {
 	params, ok := decodeParams(body)
 	if !ok {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelHeadless, http.StatusBadRequest, "bad_request", "无效的请求体")
 		return
 	}
 	code, isStr := params["code"].(string)
 	if !isStr {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelHeadless, http.StatusBadRequest, "invalid_code", "短链后缀必须为字符串")
 		return
 	}
 	code = strings.TrimSpace(code)
 	if code == "" {
-		st.completeSilently(false)
+		st.releaseSilently()
 		writeError(w, channelHeadless, http.StatusBadRequest, "missing_code", "缺少短链后缀")
 		return
 	}

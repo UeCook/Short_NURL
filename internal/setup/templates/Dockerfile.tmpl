@@ -1,0 +1,20 @@
+FROM golang:1.24-alpine AS build
+WORKDIR /src
+COPY go.mod ./
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/nurl-server ./cmd/nurl-server
+RUN CGO_ENABLED=0 go build -trimpath -buildvcs=false -o /out/nurl ./cmd/nurl
+
+FROM openresty/openresty:alpine
+WORKDIR /opt/short-nurl
+COPY --from=build /out/nurl-server /usr/local/bin/
+COPY --from=build /out/nurl /usr/local/bin/
+COPY index.html ./index.html
+COPY frontend ./frontend
+COPY backend/lua ./backend/lua
+COPY deploy/mime.types /usr/local/openresty/nginx/conf/mime.types
+RUN mkdir -p backend/data/.operations logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp && chmod 777 backend/data backend/data/.operations logs client_body_temp proxy_temp fastcgi_temp uwsgi_temp scgi_temp
+EXPOSE 8080 18500
+STOPSIGNAL SIGTERM
+CMD ["nurl-server", "-config", "/opt/short-nurl/config/config.json"]

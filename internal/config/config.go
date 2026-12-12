@@ -85,6 +85,14 @@ type Policy struct {
 	ColdFallback bool `json:"cold_fallback"`
 }
 
+type Batch struct {
+	Enabled            bool `json:"enabled"`
+	QueueCapacity      int  `json:"queue_capacity"`
+	MaxBatch           int  `json:"max_batch"`
+	WindowMS           int  `json:"window_ms"`
+	PublishConcurrency int  `json:"publish_concurrency"`
+}
+
 // Log 日志配置。
 type Log struct {
 	Level  string `json:"level"`
@@ -101,6 +109,7 @@ type Config struct {
 	Codes    Codes    `json:"codes"`
 	Internal Internal `json:"internal"`
 	Policy   Policy   `json:"policy"`
+	Batch    Batch    `json:"batch"`
 	Abuse    Abuse    `json:"abuse"`
 	Log      Log      `json:"log"`
 
@@ -157,6 +166,7 @@ func Default() *Config {
 			BackoffMS:  100,
 		},
 		Policy: Policy{ColdFallback: false},
+		Batch:  Batch{Enabled: true, QueueCapacity: 64, MaxBatch: 16, WindowMS: 3, PublishConcurrency: 4},
 		Abuse:  defaultAbuse(),
 		Log:    Log{Level: "info", Format: "text"},
 	}
@@ -333,6 +343,9 @@ func (c *Config) ValidateLinkSettings() error {
 }
 
 func (c *Config) validateRuntimeSettings() error {
+	if c.Batch.QueueCapacity < 1 || c.Batch.QueueCapacity > 1024 || c.Batch.MaxBatch < 1 || c.Batch.MaxBatch > c.Batch.QueueCapacity || c.Batch.WindowMS < 0 || c.Batch.WindowMS > 1000 || c.Batch.PublishConcurrency < 1 || c.Batch.PublishConcurrency > 64 {
+		return errors.New("batch 队列容量、批次大小、等待时间和发布并发超出允许范围")
+	}
 	if err := isoutil.NormalizeOffset(c.Site.TzOffset); err != nil {
 		return fmt.Errorf("site.tz_offset 无效: %w", err)
 	}
@@ -395,6 +408,38 @@ func (c *Config) resolvePaths() {
 	c.TempPath = resolve(c.Storage.TempPath)
 	c.KeysPath = resolve(c.Storage.KeysPath)
 	c.InternalTokenPath = resolve(c.Storage.InternalTokenPath)
+}
+
+// ResolveForSetup 解析安装向导内存中配置的数据路径。
+func (c *Config) ResolveForSetup() { c.resolvePaths() }
+
+// ValidateForSetup 校验安装向导生成的配置，不读取环境变量。
+func (c *Config) ValidateForSetup() error {
+	if err := c.validateStoragePaths(); err != nil {
+		return err
+	}
+	if err := ValidateListen(c.Server.Listen); err != nil {
+		return err
+	}
+	var err error
+	c.Site.Domain, err = NormalizeOrigin(c.Site.Domain)
+	if err != nil {
+		return fmt.Errorf("site.domain 无效: %w", err)
+	}
+	c.Site.PanelOrigin = strings.TrimSpace(c.Site.PanelOrigin)
+	if c.Site.PanelOrigin != "" {
+		c.Site.PanelOrigin, err = NormalizeOrigin(c.Site.PanelOrigin)
+		if err != nil {
+			return fmt.Errorf("site.panel_origin 无效: %w", err)
+		}
+	}
+	if err := c.ValidateLinkSettings(); err != nil {
+		return err
+	}
+	if err := c.validateRuntimeSettings(); err != nil {
+		return err
+	}
+	return c.Abuse.Validate()
 }
 
 func applyEnv(c *Config) error {

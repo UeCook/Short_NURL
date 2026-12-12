@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"github.com/UeCook/Short_NURL/internal/apikey"
 	"github.com/UeCook/Short_NURL/internal/config"
 	"github.com/UeCook/Short_NURL/internal/fslock"
+	"github.com/UeCook/Short_NURL/internal/setup"
 	"github.com/UeCook/Short_NURL/internal/store"
 )
 
@@ -32,6 +34,9 @@ func run(args []string) error {
 	if len(args) == 0 {
 		showHelp()
 		return nil
+	}
+	if args[0] == "setup" {
+		return setup.Run(context.Background(), args[1:], os.Stdin, os.Stdout)
 	}
 
 	has := func(flag string) bool {
@@ -378,6 +383,7 @@ func showHelp() {
   -svc -label:X 指定服务密钥标签（默认 default）
   -itk          生成/轮换内部通信令牌（LPA-Key）
   -look         显示密钥状态（不显示明文）
+	setup         交互式安装向导，使用 setup -h 查看参数
   -drop         撤销所有密钥（含内部令牌）
   -drop -long   仅删除常驻密钥
   -drop -full   仅删除所有一次性密钥

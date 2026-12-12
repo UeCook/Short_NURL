@@ -1,0 +1,98 @@
+worker_processes auto;
+error_log logs/error.log notice;
+pid logs/nginx.pid;
+events { worker_connections 1024; }
+http {
+    include mime.types;
+    default_type application/octet-stream;
+    client_body_temp_path "{{nginxPath .Root}}/client_body_temp";
+    proxy_temp_path "{{nginxPath .Root}}/proxy_temp";
+    fastcgi_temp_path "{{nginxPath .Root}}/fastcgi_temp";
+    uwsgi_temp_path "{{nginxPath .Root}}/uwsgi_temp";
+    scgi_temp_path "{{nginxPath .Root}}/scgi_temp";
+    lua_package_path "{{luaPath .LuaRoot}}/backend/lua/?.lua;;";
+    lua_shared_dict su_url 32m;
+    lua_shared_dict su_exp 8m;
+    lua_shared_dict su_meta 1m;
+    lua_shared_dict su_blocklist 4m;
+    limit_req_zone $binary_remote_addr zone=api:10m rate=30r/m;
+    limit_req_zone $binary_remote_addr zone=redirect_burst:10m rate=2r/s;
+    server {
+        listen {{.InternalListen}};
+        server_name _;
+        set $su_mode "managed";
+        set $su_internal_token_path "{{luaPath .TokenPath}}";
+        location /internal/ {
+            content_by_lua_block { require("shorturl.internal").dispatch() }
+        }
+        location / { return 404; }
+    }
+    server {
+        listen {{.Port}};
+        server_name {{.Hostname}};
+        {{if eq .TLS "certificate"}}listen 443 ssl;
+        ssl_certificate "{{nginxPath .Certificate}}";
+        ssl_certificate_key "{{nginxPath .PrivateKey}}";
+        ssl_protocols TLSv1.2 TLSv1.3;{{end}}
+        root "{{luaPath .Root}}";
+        index index.html;
+{{if .SymlinkGuard}}        disable_symlinks on from=$document_root;
+{{end}}        client_max_body_size 1m;
+        set $su_mode "managed";
+        set $su_domain "{{.Domain}}";
+        set $su_perm_path "{{luaPath .PermPath}}";
+        set $su_temp_path "{{luaPath .TempPath}}";
+        set $su_internal_token_path "{{luaPath .TokenPath}}";
+        set $su_tz_offset "{{.TzOffset}}";
+        set $su_expire_interval 3600;
+        set $su_redirect_code 302;
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+        location ^~ /backend/ { return 404; }
+        location ^~ /config/ { return 404; }
+        location ^~ /deploy/ { return 404; }
+        location ^~ /internal/ { return 404; }
+        location ^~ /api/ {
+            limit_req zone=api burst=5 nodelay;
+            limit_req_status 429;
+            proxy_pass http://{{.GoHost}};
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header Connection "";
+            proxy_read_timeout 15s;
+        }
+        location ^~ /headless/ {
+            limit_req zone=api burst=5 nodelay;
+            limit_req_status 429;
+            proxy_pass http://{{.GoHost}};
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_read_timeout 15s;
+        }
+        location = /healthz {
+            content_by_lua_block {
+                ngx.header["Content-Type"] = "application/json"
+                ngx.header["Cache-Control"] = "no-store"
+                if ngx.ctx.su_ready then ngx.say('{"ok":true}')
+                else ngx.status=503; ngx.say('{"ok":false}') end
+            }
+        }
+        access_by_lua_block { require("shorturl.init").init() }
+        location ~* "^/([0-9a-z-]{1,5})$" {
+            limit_req zone=redirect_burst burst=10 nodelay;
+            limit_req_status 429;
+            limit_except GET { deny all; }
+            content_by_lua_block { require("shorturl.redirect").go() }
+        }
+        location = / { try_files /index.html =404; }
+        location /frontend/ { try_files $uri =404; }
+        location / { return 404; }
+    }
+}

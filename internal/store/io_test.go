@@ -4,12 +4,45 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 )
+
+func TestAtomicWriteByteComparison(t *testing.T) {
+	for _, changed := range [][]byte{
+		[]byte(`{"after":2}`),
+		[]byte(`{"after":true} `),
+		[]byte(`{"after":tru}`),
+	} {
+		t.Run(fmt.Sprintf("length-%d", len(changed)), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "data.json")
+			before := []byte(`{"before":true}`)
+			if err := os.WriteFile(path, before, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			want := []byte(`{"after":true}`)
+			prepared, err := prepareWrites(context.Background(), []fileWrite{{path: path, payload: want}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { cleanupPrepared(prepared) })
+			prepared[0].readback = func(p pending) error {
+				if err := os.WriteFile(p.path, changed, 0o600); err != nil {
+					return err
+				}
+				return verifyFile(p)
+			}
+			if err := commitWrites(context.Background(), prepared); err == nil {
+				t.Fatal("changed staged bytes were accepted")
+			}
+			assertFileBytes(t, path, before)
+		})
+	}
+}
 
 func TestBatchRollbackUsesCurrentSnapshot(t *testing.T) {
 	for _, existed := range []bool{true, false} {
@@ -83,9 +116,11 @@ func TestReadbackFailureRollsBackAllCommittedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { cleanupPrepared(prepared) })
-	// Simulate changed bytes between preparation and readback without replacing production I/O.
-	if err := os.WriteFile(prepared[1].tmp, []byte(`{"corrupted":true}`), 0o600); err != nil {
-		t.Fatal(err)
+	prepared[1].readback = func(p pending) error {
+		if err := os.WriteFile(p.path, []byte(`{"corrupted":true}`), 0o600); err != nil {
+			return err
+		}
+		return verifyFile(p)
 	}
 	if err := commitWrites(context.Background(), prepared); err == nil || !strings.Contains(err.Error(), "写入验证失败") {
 		t.Fatalf("expected readback verification failure: %v", err)

@@ -1,7 +1,6 @@
 package link
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -22,15 +21,28 @@ func acquireOpLock(storePath, identity string) (*opLock, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(identity))
-	namespace, _, _ := strings.Cut(identity, ":")
-	bucket := uint16(sum[0])<<4 | uint16(sum[1]>>4)
-	name := fmt.Sprintf("%s-%03x.lock", namespace, bucket)
-	unlock, err := fslock.Acquire(filepath.Join(dir, name), false)
+	unlock, err := fslock.Acquire(filepath.Join(dir, opLockName(identity)), false)
 	if err != nil {
 		return nil, err
 	}
 	return &opLock{unlock: unlock}, nil
+}
+
+// opLockName 返回操作锁的文件名；批次按此名称复用同一把锁。
+func opLockName(identity string) string {
+	namespace, _, _ := strings.Cut(identity, ":")
+	return fmt.Sprintf("%s-%03x.lock", namespace, slotNumber(identity))
+}
+
+func slotNumber(identity string) uint32 {
+	const offset uint32 = 2166136261
+	const prime uint32 = 16777619
+	value := offset
+	for index := 0; index < len(identity); index++ {
+		value ^= uint32(identity[index])
+		value *= prime
+	}
+	return value & 0xfff
 }
 
 func lockFailure(err error) BizResponse {

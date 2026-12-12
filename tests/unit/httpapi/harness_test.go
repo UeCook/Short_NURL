@@ -1,8 +1,8 @@
 package httpapi_test
 
 import (
+	"context"
 	"encoding/json"
-	. "github.com/UeCook/Short_NURL/internal/httpapi"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +18,7 @@ import (
 	"github.com/UeCook/Short_NURL/internal/auth"
 	"github.com/UeCook/Short_NURL/internal/config"
 	"github.com/UeCook/Short_NURL/internal/hot"
+	. "github.com/UeCook/Short_NURL/internal/httpapi"
 	"github.com/UeCook/Short_NURL/internal/link"
 )
 
@@ -153,8 +154,13 @@ func newHarness(t *testing.T) *harness {
 	hotClient := hot.New(cfg.Internal.Host, cfg.InternalTokenPath,
 		time.Duration(cfg.Internal.TimeoutSec*float64(time.Second)),
 		cfg.Internal.MaxRetries, cfg.Internal.BackoffMS)
-	links := link.NewServices(cfg, hotClient)
+	links := link.NewServices(cfg, hotClient, authSvc)
 	srv := httptest.NewServer(NewServer(cfg, keys, authSvc, links, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = links.Shutdown(shutdownCtx)
+	})
 	t.Cleanup(srv.Close)
 
 	h := &harness{cfg: cfg, srv: srv, lua: lua, luaSrv: luaSrv, keys: keys, dir: dir}

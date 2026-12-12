@@ -42,19 +42,21 @@ deb/rpm 采用完整目录 /opt/short-nurl，保持与便携包相同的结构�
 
 ## 首次运行
 
-1. 切换到运行包根目录；deb/rpm 为 cd /opt/short-nurl。
-2. 编辑 config/config.json，将域名占位符替换为自己的 HTTP(S) 站点地址。
-3. 以实际运行用户执行 ./bin/nurl -new，妥善保存输出的密钥。
-4. 运行 ./bin/nurl-server -check，再按项目 README 配置 OpenResty 并启动服务。
+1. 切换到运行包根目录；deb/rpm 为 `cd /opt/short-nurl`。
+2. 以实际运行用户执行 `./bin/nurl setup`，按向导选择部署方式并填写站点地址。
+3. 妥善保存首次安装输出的密钥，按向导提示启动服务。
+4. 运行 `./bin/nurl-server -check-runtime` 检查配置、文件和内部 Lua 服务。
+
+自动化安装可执行 `./bin/nurl setup --non-interactive --yes --mode native --domain https://short.example.com --output /opt/short-nurl`。完整参数和 Compose 用法见[安装向导使用说明](../SETUP.md)。原有 `./bin/nurl -new` 和手动编辑配置的方式仍然可用。
 
 数据和内部令牌路径默认相对于运行包根目录，原有的初始化、配置与命令行用法保持一致。
 
-## 升级、卸载与校验
+## 升级与卸载
 
-升级前停止自己运行的进程，并备份 config/config.json 和 backend/data/。deb/rpm 将配置标为配置项：deb 按 conffile 规则处理修改，rpm 使用 %config(noreplace)；出现配置冲突时保留自己的配置并检查新版本默认值。
+升级前停止自己运行的 Go 服务和 OpenResty 进程，并备份 config/config.json 和 backend/data/。新旧版本的短码操作锁使用不同的锁槽编号，不要让两个版本的进程同时读写同一份数据。deb/rpm 将配置标为配置项：deb 按 conffile 规则处理修改，rpm 使用 %config(noreplace)；出现配置冲突时保留自己的配置并检查新版本默认值。
+
+v3.1.7 及更早版本的密钥文件只保存摘要，升级后旧密钥不能继续认证。备份并移除旧 backend/data/keys.json，重新运行 `./bin/nurl setup` 生成新密钥，并更新使用旧密钥的客户端。
 
 安装包创建空的 `backend/data/` 目录，不携带业务记录、密钥或内部令牌。没有删除运行数据的安装或卸载脚本。不要将不同架构或便携包与系统安装包混合覆盖。
 
-本次安装包未做 GPG 签名，使用发布目录的 SHA256SUMS.txt 核对下载完整性：
-
-    sha256sum -c SHA256SUMS.txt
+本次安装包未做 GPG 签名。

@@ -64,6 +64,8 @@ Short_NURL 的 Lua 后端运行在 OpenResty + LuaJIT 上。
 - WSL 在独立压力配置下使用 30,000 条永久链和 30,000 条有效临时链，每条目标 URL 为 2,048 字节，验证了托管装载、手工快照切换和 Go 管理流程。
 - OpenResty 在启动时设置 Lua 搜索路径。热字典容量不足时保留已装载的短链，并通过统计接口报告容量不足。现有部署可按新版示例更新 Lua 路径，并用实际数据核对共享区占用。
 - Go 查询复用冷存储快照，写事务复用不可变的记录内容。列表逐条输出，浏览器面板支持分页，CLI 可流式读取全量列表。
+- 新增 `nurl setup` 安装向导，支持 Docker Compose 和本机 OpenResty 两种部署方式，重复运行保留已有数据和凭证，用法见[安装向导使用说明](deploy/SETUP.md)。
+- 创建请求默认批量提交：多个请求共享一次存储事务，永久 URL 通过完整 URL 索引去重，同批相同 URL 共享一次热发布。批量参数见 `batch` 配置。
 
 ## v3.1.6 更新
 
@@ -196,6 +198,9 @@ chmod +x ./bin/nurl-server ./bin/nurl ./bin/nurl-key
 
 ### 2. 修改自己的配置
 
+推荐使用安装向导完成配置生成和首次初始化，交互与非交互用法见[安装向导使用说明](deploy/SETUP.md)。也可以按本节手动编辑配置。
+安装向导支持 Compose 和本机 OpenResty 两种方式，重复运行保留已有数据和凭证。创建请求默认按批次提交（队列 64、批次 16、收集窗口 3 毫秒、热发布并发 4），可通过 `batch` 配置调整或关闭。
+
 编辑 `config/config.json`，保留配置文件中的其他字段，按部署环境调整：
 
 | 字段 | 用途 |
@@ -206,6 +211,7 @@ chmod +x ./bin/nurl-server ./bin/nurl ./bin/nurl-key
 | `storage.*` | JSON 数据文件和内部令牌路径 |
 | `internal.host` | OpenResty 内部接口地址，默认 `http://127.0.0.1:18500` |
 | `policy.cold_fallback` | 热同步失败时的处理策略，默认 `false` |
+| `batch.*` | 创建队列容量、批次大小、收集窗口和热发布并发 |
 
 源码中的域名占位符需要替换后才能正常启动。配置在运行时读取，不会编译进二进制。可通过环境变量 `NURL_CONFIG` 指定配置文件，服务端也支持 `-config <配置文件路径>`。
 
@@ -274,7 +280,7 @@ Windows 可使用 `curl.exe`。预期响应为：
 | --- | --- |
 | `backend/data/perm.json` | 永久短链冷存储 |
 | `backend/data/temp.json` | 临时短链冷存储 |
-| `backend/data/keys.json` | API Key 摘要、前缀、预约和消费状态 |
+| `backend/data/keys.json` | API Key 凭证、前缀、预约和消费状态；compose 部署默认在 `backend/keys/keys.json` |
 | `backend/data/internal_token` | Go 与 Lua 内部通信使用的 LPA-Key |
 | `*.bak` | 写入前的数据备份 |
 | `*.lock`、`.operations/`、临时文件 | 文件锁及操作期间的辅助文件 |

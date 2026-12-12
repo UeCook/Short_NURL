@@ -292,7 +292,7 @@ func (st *requestState) writeInvalidKey(w http.ResponseWriter) {
 
 func (st *requestState) acceptAuthenticated(w http.ResponseWriter) bool {
 	if denial := st.server.guard.authSuccess(st.clientIP); denial != nil {
-		st.completeSilently(false)
+		st.releaseSilently()
 		st.writeGuardDenial(w, denial)
 		return false
 	}

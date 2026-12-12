@@ -1,0 +1,83 @@
+services:
+  nurl-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: short-nurl:local
+    user: {{yaml .User}}
+    stop_signal: SIGTERM
+    volumes:
+      - type: bind
+        source: {{yaml .ColdMount}}
+        target: {{yaml .ColdDir}}
+      - type: bind
+        source: {{yaml .KeysMount}}
+        target: {{yaml .KeysDir}}
+{{if ne .TokenDir .ColdDir}}      - type: bind
+        source: {{yaml .TokenMount}}
+        target: {{yaml .TokenDir}}
+{{end}}      - type: bind
+        source: ../config
+        target: /opt/short-nurl/config
+        read_only: true
+      - type: bind
+        source: ../deploy/short-nurl.conf
+        target: /opt/short-nurl/deploy/short-nurl.conf
+        read_only: true
+    expose: ["8080"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  openresty:
+    image: short-nurl:local
+    user: {{yaml .User}}
+    command: ["openresty", "-p", "/opt/short-nurl", "-c", "/opt/short-nurl/deploy/short-nurl.conf", "-g", "daemon off;"]
+    depends_on:
+      nurl-server:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: {{yaml .ColdMount}}
+        target: {{yaml .ColdDir}}
+{{if ne .TokenDir .ColdDir}}      - type: bind
+        source: {{yaml .TokenMount}}
+        target: {{yaml .TokenDir}}
+{{if .TokenReadOnly}}        read_only: true
+{{end}}{{end}}      - type: bind
+        source: ../deploy/short-nurl.conf
+        target: /opt/short-nurl/deploy/short-nurl.conf
+        read_only: true
+      - type: bind
+        source: ../deploy/mime.types
+        target: /opt/short-nurl/deploy/mime.types
+        read_only: true
+{{if eq .TLS "certificate"}}      - type: bind
+        source: {{yaml .Certificate}}
+        target: /opt/short-nurl/deploy/tls.crt
+        read_only: true
+      - type: bind
+        source: {{yaml .PrivateKey}}
+        target: /opt/short-nurl/deploy/tls.key
+        read_only: true
+{{end}}      - type: bind
+        source: ../frontend
+        target: /opt/short-nurl/frontend
+        read_only: true
+      - type: bind
+        source: ../index.html
+        target: /opt/short-nurl/index.html
+        read_only: true
+      - type: bind
+        source: ../backend/lua
+        target: /opt/short-nurl/backend/lua
+        read_only: true
+      - type: bind
+        source: ../logs
+        target: /opt/short-nurl/logs
+    ports:
+      - "${PUBLIC_PORT:-{{.Port}}}:{{.Port}}"
+{{if eq .TLS "certificate"}}      - "443:443"
+{{end}}    restart: unless-stopped

@@ -124,14 +124,14 @@ func (st *requestState) authenticate(credential string, allowed []string) auth.R
 	return st.server.Auth.AuthenticateContext(ctx, credential, allowed)
 }
 
-func (st *requestState) completeOnetime(success bool) bool {
+// releaseOnetime 释放创建前失败请求的一次性预约；创建请求的预约由业务层结算。
+func (st *requestState) releaseOnetime() bool {
 	if st.authCtx == nil || !st.authCtx.Consumed {
 		return true
 	}
-	// A disconnected client can still leave a reservation to finalize or release.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(st.r.Context()), keyLockWait)
 	defer cancel()
-	return st.server.Auth.CompleteContext(ctx, st.authCtx, success)
+	return st.server.Auth.CompleteContext(ctx, st.authCtx, false)
 }
 
 func (st *requestState) recoverAs(w http.ResponseWriter) {

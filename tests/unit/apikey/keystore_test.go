@@ -140,3 +140,86 @@ func TestFillPoolRepairsNullSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestFillPoolFullPoolDoesNotRewriteFile(t *testing.T) {
+	k, path := newTestStore(t)
+	if _, err := k.FillPool(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := k.FillPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("full pool generated %d keys", len(keys))
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("full pool rewrote keys.json")
+	}
+	current, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !current.ModTime().Equal(info.ModTime()) {
+		t.Fatal("full pool touched keys.json")
+	}
+}
+
+func TestReadOnlyStatusDoesNotReapReservations(t *testing.T) {
+	k, path := newTestStore(t)
+	keys, err := k.FillPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := k.Verify(keys[0], []string{"onetime"}); !result.OK {
+		t.Fatalf("reservation failed: %+v", result)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := k.ReadOnlyStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.OnetimeReservedCount != 1 {
+		t.Fatalf("reserved count: %+v", status)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("read-only status rewrote keys.json")
+	}
+}
+
+func TestDecodeRejectsNullRoot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys.json")
+	if err := os.WriteFile(path, []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	k := New(path, "+08:00", 7, 2)
+	if _, err := k.ReadOnlyStatus(); err == nil {
+		t.Fatal("null keys file was accepted")
+	}
+	if _, err := k.FillPool(); err == nil {
+		t.Fatal("null keys file was replaced")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "null" {
+		t.Fatalf("null keys file changed: %s %v", raw, err)
+	}
+}

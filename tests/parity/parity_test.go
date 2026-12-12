@@ -113,7 +113,7 @@ func TestParity(t *testing.T) {
 	authSvc := auth.New(keys)
 	hotClient := hot.New(cfg.Internal.Host, cfg.InternalTokenPath,
 		time.Duration(cfg.Internal.TimeoutSec*float64(time.Second)), 3, 50)
-	links := link.NewServices(cfg, hotClient)
+	links := link.NewServices(cfg, hotClient, authSvc)
 	goSrv := httptest.NewServer(httpapi.NewServer(cfg, keys, authSvc, links, nil))
 	t.Cleanup(goSrv.Close)
 
